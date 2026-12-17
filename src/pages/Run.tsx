@@ -1,0 +1,463 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, type ModelInfo } from "../api";
+import { useApp, fmtSize } from "../appctx";
+import { MODEL_FILTERS, modelMatches } from "../modelkind";
+import { Icon, I, toast, poll } from "../ui";
+import { bench, getTps, putTps, tpsLevel } from "../perf";
+
+export default function Run() {
+  const { env, settings, tick, save, refresh } = useApp();
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [svc, setSvc] = useState<{ running: boolean; port: number | null }>({ running: false, port: null });
+  const [gw, setGw] = useState<{ running: boolean; port: number }>({ running: false, port: 0 });
+  const [busy, setBusy] = useState("");
+  const [testing, setTesting] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [log, setLog] = useState("");
+  const [net, setNet] = useState<{ allow_lan: boolean; lan_ip: string; port: number }>({
+    allow_lan: false,
+    lan_ip: "",
+    port: 0,
+  });
+  const [lanBusy, setLanBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const st = await api.serviceState();
+      setSvc(st);
+      setGw(await api.gatewayState());
+      setNet(await api.netInfo());
+      if (st.running) setModels(await api.listModels());
+      else setModels([]);
+    } catch {
+      /* 服务切换中，下一轮再取 */
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    return poll(load, 6000);
+  }, [load]);
+
+  const tpsOf = (id: string) => tick?.models.find((m) => m.id === id)?.tps ?? 0;
+  const loaded = useMemo(() => models.filter((m) => m.status === "loaded"), [models]);
+  const loading = useMemo(() => models.filter((m) => m.status === "loading"), [models]);
+  const idle = useMemo(() => models.filter((m) => m.status !== "loaded" && m.status !== "loading"), [models]);
+  const [kindF, setKindF] = useState("全部");
+  const idleShown = useMemo(
+    () => idle.filter((m) => modelMatches(m.kind, m.display || m.id, kindF)),
+    [idle, kindF]
+  );
+  const countOf = (f: string) => idle.filter((m) => modelMatches(m.kind, m.display || m.id, f)).length;
+  const residentMb = loaded.reduce((a, m) => a + (m.vram_mb || 0), 0);
+  const vramTotal = env?.gpu?.vram_total ?? 0;
+  /** 估算显存吃掉总显存 92% 以上，基本装不下，需要提示 */
+  const overVram = (mb: number) => vramTotal > 0 && mb > vramTotal * 0.92;
+  const max = settings?.max_loaded ?? 3;
+
+  const start = async () => {
+    setStarting(true);
+    try {
+      const p = await api.serviceStart();
+      toast(`模型服务已启动 · 端口 ${p}`);
+      await load();
+      await refresh();
+    } catch (e) {
+      toast(String(e));
+    }
+    setStarting(false);
+  };
+
+  const stop = async () => {
+    await api.serviceStop();
+    toast("模型服务已停止");
+    await load();
+    await refresh();
+  };
+
+  const restart = async () => {
+    setStarting(true);
+    try {
+      const p = await api.serviceRestart();
+      toast(`模型服务已重启 · 端口 ${p}`);
+      await load();
+      await refresh();
+    } catch (e) {
+      toast(String(e));
+    }
+    setStarting(false);
+  };
+
+  const toggleLan = async () => {
+    setLanBusy(true);
+    try {
+      const r = await api.setAllowLan(!net.allow_lan);
+      toast(r.allow_lan ? `已开启局域网访问 · http://${r.lan_ip}:${r.port}/v1` : "已关闭，只有本机能调用");
+      await load();
+    } catch (e) {
+      toast(String(e));
+    }
+    setLanBusy(false);
+  };
+
+  const doLoad = async (m: ModelInfo) => {
+    setBusy(m.id);
+    try {
+      await api.loadModel(m.id);
+      toast(`已加载 ${m.display || m.id}`);
+      await load();
+    } catch (e) {
+      toast(String(e));
+    }
+    setBusy("");
+  };
+
+  const doUnload = async (m: ModelInfo) => {
+    setBusy(m.id);
+    try {
+      await api.unloadModel(m.id);
+      toast(`已卸载 ${m.display || m.id}`);
+      await load();
+    } catch (e) {
+      toast(String(e));
+    }
+    setBusy("");
+  };
+
+  const changeMax = async (n: number) => {
+    if (!settings) return;
+    if (n === max) return;
+    const ok = n > loaded.length || confirm("驻留数小于当前已加载模型数，保存后会重启服务并释放已加载模型，继续？");
+    if (!ok) return;
+    await save({ ...settings, max_loaded: n });
+    const r = await api.setMaxLoaded(n);
+    toast(r.running ? `已允许同时驻留 ${n} 个模型，服务已重启` : `已允许同时驻留 ${n} 个模型`);
+    await load();
+  };
+
+  const measure = async (m: ModelInfo) => {
+    if (!gw.running) return toast("先启动模型服务");
+    setTesting(m.id);
+    try {
+      if (m.status !== "loaded") {
+        toast(`正在加载 ${m.display || m.id}…`);
+        await api.loadModel(m.id);
+      }
+      const t = await bench(m.id, gw.port);
+      putTps(m.path, t);
+      putTps(m.id, t);
+      toast(`${m.display || m.id} 实测 ${t.toFixed(1)} tok/s`);
+      await load();
+    } catch (e) {
+      toast(String(e));
+    }
+    setTesting("");
+  };
+
+  const base = `http://127.0.0.1:${gw.port || env?.service_port || 18080}/v1`;
+  const lanBase = net.allow_lan && net.lan_ip ? `http://${net.lan_ip}:${net.port || gw.port}/v1` : "";
+  const copy = async (t: string) => {
+    try {
+      await navigator.clipboard.writeText(t);
+      toast("已复制");
+    } catch {
+      toast("复制失败，请手动选择");
+    }
+  };
+
+  return (
+    <div className="page wide">
+      <div className="page-h">
+        <div className="ph-txt">
+          <h1>运行</h1>
+          <span className="sub">一个端口挂多个模型，按需加载、常驻不换端口，和 Ollama 一样用</span>
+        </div>
+        <div className="row">
+          <button className="btn sm" onClick={() => api.openPath(settings?.models_dir || "").catch(() => {})}>
+            <Icon d={I.folder} /> 模型目录
+          </button>
+        </div>
+      </div>
+
+      <div className="run-hero">
+        <div className="panel svc">
+          <div className="svc-top">
+            <div className="svc-state">
+              <span className={`pulse ${svc.running ? "on" : ""}`} />
+              <div>
+                <b>{svc.running ? "模型服务运行中" : "模型服务未启动"}</b>
+                <div className="svc-port">
+                  {svc.running
+                    ? `${base}${lanBase ? ` · 局域网 ${lanBase}` : ""} · 已驻留 ${loaded.length}/${max}`
+                    : "启动后即可在对话、Agent 和外部程序里调用"}
+                </div>
+              </div>
+            </div>
+            <div className="svc-actions">
+              {svc.running ? (
+                <button className="btn sm" onClick={stop}>
+                  停止
+                </button>
+              ) : (
+                <button className="btn primary sm" onClick={start} disabled={starting}>
+                  {starting ? "启动中…" : "启动服务"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="maxrow">
+            <div>
+              <div style={{ fontSize: 12.5 }}>同时驻留模型数</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                超出显存会互相挤占，建议 2～3 个；改动会重启服务
+              </div>
+            </div>
+            <div className="stepper">
+              <button onClick={() => changeMax(Math.max(1, max - 1))} disabled={max <= 1}>
+                −
+              </button>
+              <b>{max}</b>
+              <button onClick={() => changeMax(Math.min(8, max + 1))} disabled={max >= 8}>
+                +
+              </button>
+            </div>
+          </div>
+
+          <div className="maxrow">
+            <div>
+              <div style={{ fontSize: 12.5 }}>局域网访问</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                {net.allow_lan
+                  ? `同网段设备可用 ${lanBase || "本机 IP"} 调用；切换会重启一次网关`
+                  : "关闭时只有本机 127.0.0.1 能调用，避免同网段设备乱用你的显卡"}
+              </div>
+            </div>
+            <button
+              className={`switch ${net.allow_lan ? "on" : ""}`}
+              onClick={toggleLan}
+              disabled={lanBusy}
+              title={net.allow_lan ? "关闭局域网访问" : "开启局域网访问"}
+            >
+              <i />
+            </button>
+          </div>
+
+          <div className="row" style={{ gap: 14, fontSize: 12, color: "var(--text-3)" }}>
+            <span>
+              已驻留显存 <b className="mono" style={{ color: "var(--text)" }}>{fmtSize(residentMb)}</b>
+            </span>
+            <span>显卡上限 {fmtSize(env?.gpu?.vram_total ?? 0)}</span>
+            <span>模型 {models.length} 个</span>
+          </div>
+        </div>
+
+        <div className="panel svc">
+          <h3 style={{ fontSize: 13 }}>外部程序调用</h3>
+          <div className="api-mini">
+            <span className="mono">{lanBase || base}</span>
+            <span>OpenAI 兼容地址，客户端填到这里即可，后面的路径由客户端自己拼</span>
+            <span>model 填下面任意模型 id，未加载会自动加载</span>
+          </div>
+          <div className="row">
+            <button className="btn sm" onClick={() => copy(lanBase || base)}>
+              复制接口地址
+            </button>
+            <button className="btn sm ghost" onClick={() => api.serviceLog(200).then(setLog).catch((e) => toast(String(e)))}>
+              查看服务日志
+            </button>
+          </div>
+          {log && <pre className="logbox">{log}</pre>}
+        </div>
+      </div>
+
+      <div className="section-h">
+        <h2>已驻留</h2>
+        <span className="muted">
+          {loaded.length} 个 · 合计 {fmtSize(residentMb)}
+        </span>
+      </div>
+
+      {loaded.length + loading.length === 0 ? (
+        <div className="panel empty">
+          还没有模型驻留。在下面点「加载」，或在「对话」里直接发消息，会按需自动加载。
+        </div>
+      ) : (
+        <div className="resident">
+          {[...loading, ...loaded].map((m) => (
+            <div className="rmodel loaded" key={m.id}>
+              <div className="rh">
+                <b>{m.display || m.id}</b>
+                <span className={`tier ${m.status === "loaded" ? "fast" : "ok"}`}>
+                  {m.status === "loaded" ? "已驻留" : "加载中"}
+                </span>
+              </div>
+              <div className="meta">
+                <span>{m.quant || "—"}</span>
+                <span>{m.kind}</span>
+                <span>{m.size_mb ? fmtSize(m.size_mb) : "—"}</span>
+                {!!m.vram_mb && <span>{fmtSize(m.vram_mb)} 显存{m.vram_est ? "·估" : ""}</span>}
+                {!!m.ctx && <span>ctx {m.ctx}</span>}
+              </div>
+              <div className="rf">
+                <span className="tps">
+                  {(() => {
+                    const live = Math.round(tpsOf(m.id));
+                    const baked = Math.round(getTps(m.path) || getTps(m.id));
+                    if (live > 0) {
+                      return (
+                        <>
+                          {live}
+                          <small>tok/s 实时</small>
+                        </>
+                      );
+                    }
+                    if (baked > 0) {
+                      return (
+                        <>
+                          {baked}
+                          <small>tok/s 实测</small>
+                        </>
+                      );
+                    }
+                    return (
+                      <span className="muted" style={{ fontSize: 11.5 }}>
+                        速度未测
+                      </span>
+                    );
+                  })()}
+                </span>
+                <button className="btn sm danger" disabled={busy === m.id} onClick={() => doUnload(m)}>
+                  卸载
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="section-h">
+        <h2>全部模型</h2>
+        <span className="muted">点「加载」把模型放进显存，多个模型可以同时驻留</span>
+      </div>
+
+      <div className="filters" style={{ margin: "0 0 10px", alignItems: "center" }}>
+        {MODEL_FILTERS.map((f) => {
+          const n = f === "全部" ? idle.length : countOf(f);
+          return (
+            <button key={f} className={`chip ${kindF === f ? "on" : ""}`} onClick={() => setKindF(f)}>
+              {f}
+              {f !== "全部" && !!n && <span className="cnt">{n}</span>}
+            </button>
+          );
+        })}
+        <span style={{ flex: 1 }} />
+        <span className="muted" style={{ fontSize: 12 }}>
+          显示 {idleShown.length} / {idle.length} 个
+        </span>
+      </div>
+
+      {!svc.running ? (
+        <div className="panel empty">
+          <div>服务未启动，先点上方「启动服务」。</div>
+          <div className="row" style={{ justifyContent: "center", marginTop: 10 }}>
+            <button className="btn primary sm" onClick={start} disabled={starting}>
+              {starting ? "启动中…" : "启动服务"}
+            </button>
+          </div>
+        </div>
+      ) : models.length === 0 ? (
+        <div className="panel empty">
+          <div>模型服务在跑，但一个模型都没读出来。</div>
+          <div className="muted" style={{ marginTop: 4 }}>
+            多半是内部路由进程没起来，点下面重新拉一次；还不行就去「设置」确认模型目录是 D:\AI-Models。
+          </div>
+          <div className="row" style={{ justifyContent: "center", marginTop: 10 }}>
+            <button className="btn primary sm" onClick={restart} disabled={starting}>
+              {starting ? "重启中…" : "重新启动模型服务"}
+            </button>
+            <button className="btn sm" onClick={load}>
+              再读一次
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="tbl">
+          <div className="tbl-h">
+            <span className="c-name">模型</span>
+            <span className="c-type">类型</span>
+            <span className="c-size">大小</span>
+            <span className="c-q">显存</span>
+            <span className="c-st">速度</span>
+            <span className="c-act" style={{ flexBasis: 118 }} />
+          </div>
+          {idleShown.map((m) => {
+            // 草稿 / 投影文件不能单独加载，测速也会失败，直接不给按
+            const special = /dspark|dflash|draft|eagle|mtp|mmproj|projector/i.test(m.path || m.id);
+            return (
+            <div className="tbl-r" key={m.id}>
+              <div className="proc-name c-name">
+                <b>{m.display || m.id}</b>
+                <span>{m.id}</span>
+              </div>
+              <span className="tag c-type">{m.kind}</span>
+              <span className="mono c-size" style={{ color: "var(--text-3)" }}>
+                {m.size_mb ? fmtSize(m.size_mb) : "—"}
+              </span>
+              <span className="mono c-q" style={{ color: "var(--text-3)" }} title={special ? "草稿 / 投影文件跟着主模型跑，不单独占显存" : undefined}>
+                {special ? "—" : m.vram_mb ? (
+                  <>
+                    {fmtSize(m.vram_mb)}
+                    {m.vram_est ? "·估" : ""}
+                    {overVram(m.vram_mb) && (
+                      <em
+                        className="vram-over"
+                        title={`估算 ${fmtSize(m.vram_mb)}，超过本机显存 ${fmtSize(vramTotal)}，加载后会有一部分放到内存里，速度明显变慢`}
+                      >
+                        超限
+                      </em>
+                    )}
+                  </>
+                ) : "—"}
+              </span>
+              <span className="c-st">
+                {(() => {
+                  if (special) return <span className="muted" style={{ fontSize: 11.5 }}>—</span>;
+                  const t = Math.round(getTps(m.path) || getTps(m.id));
+                  if (!t) return <span className="muted" style={{ fontSize: 11.5 }}>未测</span>;
+                  return <span className={`tier ${tpsLevel(t)}`}>{t}</span>;
+                })()}
+              </span>
+              <div className="c-act" style={{ flexBasis: 118, gap: 4 }}>
+                <button
+                  className="btn sm ghost"
+                  disabled={testing === m.id || special}
+                  title={special ? "草稿 / 投影文件不能单独加载，测速没有意义" : "实测一下 tok/s"}
+                  onClick={() => measure(m)}
+                >
+                  {testing === m.id ? "测速中" : "测速"}
+                </button>
+                {special ? (
+                  <span className="tag" title="草稿 / 投影文件，只能配合主模型使用，单独加载会失败">
+                    不能单独加载
+                  </span>
+                ) : (
+                  <button className="btn sm soft" disabled={busy === m.id} onClick={() => doLoad(m)}>
+                    {busy === m.id ? "加载中…" : "加载"}
+                  </button>
+                )}
+              </div>
+            </div>
+            );
+          })}
+          {idleShown.length === 0 && (
+            <div className="empty" style={{ padding: "26px 16px" }}>
+              {idle.length === 0 ? "没有可加载的模型了，所有模型都在显存里。" : `没有「${kindF}」类模型，切回「全部」看看。`}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+

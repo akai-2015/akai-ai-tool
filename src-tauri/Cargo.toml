@@ -1,0 +1,41 @@
+[package]
+name = "locmodel"
+version = "1.1.0"
+description = "LocModel 本地模型台（复刻）"
+authors = ["LocModel"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "locmodel_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# 生产构建必须启用：启用后前端资源被打包进 exe，不再访问 http://127.0.0.1:1420
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "net", "fs"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+futures-util = "0.3"
+bytes = "1"
+dirs = "5"
+windows-sys = { version = "0.59", features = ["Win32_System_SystemInformation", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Performance"] }
+parking_lot = "0.12"
+sysinfo = "0.33"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
