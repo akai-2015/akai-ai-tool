@@ -42,10 +42,10 @@ npm run tauri build
 更新源就是本仓库的 Releases。发布新版本时：
 
 - Tag 用 `v<版本号>`，例如 `v1.1.0`
-- 附件放 NSIS 安装包 `阿凯AI工具_<版本>_x64-setup.exe`
+- 附件放 NSIS 安装包；GitHub 上传接口会把中文文件名截断，`发布新版本.ps1` 会自动规范成 `akai-ai-tool_<版本>_x64-setup.exe`
 - 客户端按「`setup` + `x64` + `.exe`」挑选附件，找不到时依次退到 `.msi` 或唯一 `.exe`
 
-本机下载走直连 + `gh-proxy.com` + `ghfast.top` 镜像兜底；检查版本走 `https://api.github.com/repos/<仓库>/releases/latest`。
+本机下载走直连 + `gh-proxy.com` + `ghfast.top` 镜像兜底（国内 `github.com:443` 常被墙，实测 `gh-proxy.com` 可用）；检查版本走 `https://api.github.com/repos/<仓库>/releases/latest`。
 
 ## 数据目录
 

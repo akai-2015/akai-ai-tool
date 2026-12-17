@@ -59,23 +59,37 @@ try {
   } else { throw }
 }
 
-# 2. 上传安装包（同名附件先删再传）
+# 2. 定附件名（GitHub 上传接口会把中文名截掉，统一改成纯 ASCII）
+$assetName = $asset.Name
+if ($assetName -match '[^\x00-\x7F]') {
+  $ext = [IO.Path]::GetExtension($assetName)          # .exe / .msi
+  $kind = if ($assetName -match 'msi') { "x64.msi" } else { "x64-setup.exe" }
+  $assetName = "$($Repo.Split('/')[-1])`_$ver`_$kind"
+  "附件名含中文，按 ASCII 规范化为：$assetName"
+}
+
+# 同名附件先删再传
 foreach ($a in @($release.assets)) {
-  if ($a -and $a.name -eq $asset.Name) {
+  if ($a -and $a.name -eq $assetName) {
     "删除同名旧附件：$($a.name)"
     Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/assets/$($a.id)" -Headers $headers -Method Delete -TimeoutSec 30 | Out-Null
   }
 }
 
-$uploadUrl = "https://uploads.github.com/repos/$repo/releases/$($release.id)/assets?name=$([uri]::EscapeDataString($asset.Name))"
-$upHeaders = @{
-  Authorization  = "token $Token"
-  "User-Agent"   = "akai-ai-tool-publisher"
-  Accept         = "application/vnd.github+json"
-  "Content-Type" = "application/octet-stream"
-}
-"上传 $($asset.Name)（$([math]::Round($asset.Length/1MB,2)) MB）..."
-$up = Invoke-RestMethod -Uri $uploadUrl -Headers $upHeaders -Method Post -InFile $asset.FullName -TimeoutSec 600
+"上传 $($asset.Name) -> $assetName（$([math]::Round($asset.Length/1MB,2)) MB）..."
+$uploadUrl = "https://uploads.github.com/repos/$repo/releases/$($release.id)/assets?name=$assetName"
+Add-Type -AssemblyName System.Net.Http
+$client = [System.Net.Http.HttpClient]::new()
+$client.Timeout = [TimeSpan]::FromMinutes(15)
+$client.DefaultRequestHeaders.Add("Authorization", "token $Token")
+$client.DefaultRequestHeaders.Add("User-Agent", "akai-ai-tool-publisher")
+$client.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json")
+$body = [System.Net.Http.ByteArrayContent]::new([IO.File]::ReadAllBytes($asset.FullName))
+$body.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new("application/octet-stream")
+$resp = $client.PostAsync($uploadUrl, $body).GetAwaiter().GetResult()
+$text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+if (-not $resp.IsSuccessStatusCode) { throw "上传失败（$([int]$resp.StatusCode)）：$text" }
+$up = $text | ConvertFrom-Json
 "上传完成：$($up.name)  $([math]::Round($up.size/1MB,2)) MB"
 "下载地址（客户端会自动挑这个包）：$($up.browser_download_url)"
 "Release 页面：$($release.html_url)"
