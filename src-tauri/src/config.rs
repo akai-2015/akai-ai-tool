@@ -111,7 +111,7 @@ impl Default for Settings {
             model_dir,
             theme: "light".into(),
             update_feed: String::new(),
-            update_repo: String::new(),
+            update_repo: "akai-2015/akai-ai-tool".into(),
             allow_lan: false,
             overrides: HashMap::new(),
         }
