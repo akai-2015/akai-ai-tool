@@ -58,6 +58,42 @@ export default function Settings() {
     setChecking(false);
   };
 
+  const installApp = async () => {
+    if (!upd?.app_url) return;
+    setAppBusy(true);
+    try {
+      toast("开始下载安装包…");
+      const p = await api.downloadAppUpdate(upd.app_url);
+      toast(`下载完成，正在静默安装：${p}`);
+      await api.installAppUpdate(p);
+    } catch (e) {
+      toast(String(e));
+      setAppBusy(false);
+    }
+  };
+
+  // 客户端更新：高级页与关于页共用同一组状态和按钮
+  const appUpdateRow = (
+    <div className="row wrap">
+      <span className="tag">当前 v{env?.app_version ?? "1.1.0"}</span>
+      {upd?.app_latest && <span className="tag">最新 {upd.app_latest}</span>}
+      <button className="btn sm" onClick={check} disabled={checking}>
+        {checking ? "检查中…" : "检查更新"}
+      </button>
+      <button className="btn primary sm" disabled={appBusy || !upd?.app_has_update || !upd?.app_url} onClick={installApp}>
+        {appBusy ? "下载安装中…" : "下载并安装"}
+      </button>
+    </div>
+  );
+
+  const appUpdateStatus = upd?.app_has_update ? (
+    <div className="muted">发现新版本 {upd.app_latest}：{upd.notes?.slice(0, 200) || "无更新说明"}</div>
+  ) : (
+    <div className="muted">
+      {upd?.app_latest ? `客户端已是最新（${upd.app_latest}）` : "点「检查更新」比对 GitHub Releases 上的最新版本"}
+    </div>
+  );
+
   if (!draft) return <div className="page"><div className="empty">读取设置…</div></div>;
 
   return (
@@ -448,39 +484,8 @@ export default function Settings() {
               <span>备用 JSON 源（可选：version / url / notes；填了仓库就走仓库）</span>
               <input type="text" value={draft.update_feed} onChange={(e) => set("update_feed", e.target.value)} />
             </label>
-            <div className="row wrap">
-              <span className="tag">当前 v{env?.app_version ?? "1.0.0"}</span>
-              {upd?.app_latest && <span className="tag">最新 {upd.app_latest}</span>}
-              <button className="btn sm" onClick={check} disabled={checking}>
-                {checking ? "检查中…" : "检查更新"}
-              </button>
-              <button
-                className="btn primary sm"
-                disabled={appBusy || !upd?.app_has_update || !upd?.app_url}
-                onClick={async () => {
-                  if (!upd?.app_url) return;
-                  setAppBusy(true);
-                  try {
-                    toast("开始下载安装包…");
-                    const p = await api.downloadAppUpdate(upd.app_url);
-                    toast(`下载完成，正在静默安装：${p}`);
-                    await api.installAppUpdate(p);
-                  } catch (e) {
-                    toast(String(e));
-                    setAppBusy(false);
-                  }
-                }}
-              >
-                {appBusy ? "下载安装中…" : "下载并安装"}
-              </button>
-            </div>
-            {upd?.app_has_update ? (
-              <div className="muted">发现新版本 {upd.app_latest}：{upd.notes.slice(0, 200) || "无更新说明"}</div>
-            ) : (
-              <div className="muted">
-                {upd?.app_latest ? `客户端已是最新（${upd.app_latest}）` : "还没有检查过；填好仓库后点「检查更新」"}
-              </div>
-            )}
+            {appUpdateRow}
+            {appUpdateStatus}
           </div>
           <div className="set-block">
             <h3>数据</h3>
@@ -508,9 +513,15 @@ export default function Settings() {
       {tab === "about" && (
         <div className="set-grid">
           <div className="set-block">
+            <h3>版本更新</h3>
+            {appUpdateRow}
+            {appUpdateStatus}
+            <div className="muted">升级源：{draft.update_repo || "未填（去「高级」里填 owner/repo）"}</div>
+          </div>
+          <div className="set-block">
             <h3>阿凯AI工具 · 本地模型台</h3>
             <div className="row wrap">
-              <span className="tag">版本 {env?.app_version ?? "1.0.0"}</span>
+              <span className="tag">版本 {env?.app_version ?? "1.1.0"}</span>
               <span className="tag">Tauri 2 · llama.cpp</span>
               <span className="tag">单端口多模型</span>
             </div>
@@ -518,7 +529,7 @@ export default function Settings() {
               所有模型都在这台电脑上运行，对话不上传。模型文件、运行日志都在本机。
             </div>
             <div className="muted">
-              这次打开的是本机版本：设置 →「高级」里填好升级源仓库（owner/repo），点「检查更新」就能比对、下载并静默安装新版本；llama.cpp 推理引擎在「推理引擎」里单独升级。
+              客户端自身升级点上方「检查更新」；llama.cpp 推理引擎在「推理引擎」里单独升级，两者互不影响。
             </div>
           </div>
         </div>
