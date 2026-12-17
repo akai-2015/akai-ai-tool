@@ -183,18 +183,28 @@ pub async fn check(sh: &Shared) -> UpdateInfo {
 
     // 软件自身更新：优先 GitHub Releases，再看自定义 JSON 源，最后兜底本机安装包
     let repo = sh.settings.lock().update_repo.trim().to_string();
+    let mut repo_failed = false;
     if !repo.is_empty() {
+        ulog(&format!("检查客户端更新：{repo}"));
         match github_latest(sh, &repo).await {
             Ok((ver, url, notes)) => {
                 info.app_latest = ver;
                 info.app_url = url;
                 info.notes = notes;
                 info.app_has_update = ver_gt(&info.app_latest, &info.app_current);
+                ulog(&format!(
+                    "GitHub latest = {}，安装包 = {}",
+                    info.app_latest,
+                    if info.app_url.is_empty() { "（无）" } else { info.app_url.as_str() }
+                ));
                 if info.app_has_update && info.app_url.is_empty() {
                     info.error = format!("{repo} 的 Release 没有可用的安装包附件（要 .exe 或 .msi）");
                 }
             }
             Err(e) => {
+                // 仓库填了但拉不到：直接报错，别退化成“扫本机安装包”，否则会拿别的产品的包当更新
+                ulog(&format!("GitHub 检查失败：{e}"));
+                repo_failed = true;
                 if info.error.is_empty() {
                     info.error = e;
                 }
@@ -219,7 +229,7 @@ pub async fn check(sh: &Shared) -> UpdateInfo {
             }
         }
     }
-    if !info.app_has_update {
+    if !info.app_has_update && !repo_failed {
         if let Some((ver, path)) = scan_local_installer(sh) {
             if ver_gt(&ver, &info.app_current) {
                 info.app_latest = ver.clone();
@@ -334,11 +344,9 @@ fn ver_gt(a: &str, b: &str) -> bool {
 }
 
 /// 安装包文件名前缀（productName 不同，Tauri 生成的包名也不同）
+/// 注意：不要放 locmodel —— D 盘那个 LocModel 3.x 是另一个程序，会把它的包当成我们的更新
 fn installer_prefix_ok(lower: &str) -> bool {
-    lower.starts_with("modeldeck_")
-        || lower.starts_with("阿凯") 
-        || lower.starts_with("akai")
-        || lower.starts_with("locmodel_")
+    lower.starts_with("modeldeck_") || lower.starts_with("阿凯") || lower.starts_with("akai")
 }
 
 /// 在常见目录里找 <产品名>_<ver>_x64-setup.exe，返回版本与路径
@@ -399,7 +407,6 @@ pub fn run_installer(path: &str) -> Result<(), String> {
     let ours = lower.contains("modeldeck")
         || lower.contains("阿凯")
         || lower.contains("akai")
-        || lower.contains("locmodel")
         || std::path::Path::new(path).starts_with(config::data_dir().join("updates"));
     if !name_ok || !ours {
         return Err("只允许运行本工具自己的安装包".into());
