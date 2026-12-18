@@ -5,6 +5,9 @@ import { MODEL_FILTERS, modelMatches } from "../modelkind";
 import { Icon, I, toast, poll } from "../ui";
 import { bench, getTps, putTps, tpsLevel } from "../perf";
 
+/** 草稿 / 投影文件跟着主模型跑，不能单独加载，也不该出现在启动设置里 */
+const SPECIAL_FILE = /dspark|dflash|draft|eagle|mtp|mmproj|projector/i;
+
 const CTX_OPTS: [string, string][] = [
   ["0", "自动"],
   ["8192", "8K"],
@@ -112,7 +115,8 @@ export default function Run() {
         await refresh();
       }
     } catch (e) {
-      toast(String(e));
+      // 保存失败必须把后端原话带出来，不能只弹「保存失败」
+      toast(`保存失败：${String(e)}`);
     }
     setLpBusy(false);
   };
@@ -133,6 +137,45 @@ export default function Run() {
   const overVram = (mb: number) => vramTotal > 0 && mb > vramTotal * 0.92;
   const max = settings?.max_loaded ?? 3;
   const pickModel = useMemo(() => models.find((m) => m.id === pick), [models, pick]);
+
+  /**
+   * 智能推荐：只看两个确定的量——模型大小占显存的比例、模型自己声明的最长上下文。
+   * 模型越大，留给 KV 缓存的显存越少，上下文就越要收着点，否则加载成功、一发长消息就炸。
+   */
+  const rec = useMemo(() => {
+    if (!pickModel) return null;
+    const vramMb = env?.gpu?.vram_total ?? 0;
+    const sizeMb = pickModel.size_mb || 0;
+    const maxCtx = pickModel.n_ctx_train || 0;
+    const hasGpu = vramMb > 0;
+    const ratio = hasGpu ? sizeMb / vramMb : 1;
+    let ctx = !hasGpu ? 8192 : ratio <= 0.4 ? 32768 : ratio <= 0.6 ? 16384 : ratio <= 0.8 ? 8192 : 4096;
+    const capNote: string[] = [];
+    if (maxCtx > 0 && ctx > maxCtx) {
+      capNote.push(`模型自己最长只支持 ${Math.round(maxCtx / 1024)}K，已按它封顶`);
+      ctx = maxCtx;
+    }
+    const kv = ratio > 0.55 ? "q8_0" : "";
+    const flash = hasGpu ? "on" : "";
+    const loadMode = !hasGpu || ratio >= 0.9 ? "none" : "";
+    const why: string[] = [];
+    why.push(
+      hasGpu
+        ? `模型 ${fmtSize(sizeMb)} 占显存 ${fmtSize(vramMb)} 的 ${Math.round(ratio * 100)}%，单槽 ${Math.round(ctx / 1024)}K 给 KV 缓存和计算留了余量`
+        : "没检测到可用显卡，只能 CPU 跑，上下文压到 8K 先保速度"
+    );
+    why.push(
+      kv === "q8_0"
+        ? "模型已经占了六成以上显存，KV 缓存改用 Q8_0 大约省一半（配合 Flash Attention，精度损失很小）"
+        : "显存还宽裕，KV 缓存保持默认 F16，精度最好"
+    );
+    if (flash === "on") why.push("开 Flash Attention：注意力计算更快，KV 量化也要求它开着");
+    if (loadMode === "none") why.push("模型快占满显存，用 --no-mmap 整块读进内存，避免加载时反复换页");
+    why.push(...capNote);
+    why.push("这只是起点：显存不够就往下调一档，模型跑不动就先卸载别的模型");
+    return { ctx, kv, flash, loadMode, why };
+  }, [pickModel, env?.gpu?.vram_total]);
+
 
   const start = async () => {
     setStarting(true);
@@ -431,7 +474,9 @@ export default function Run() {
             onChange={(e) => setPick(e.target.value)}
           >
             <option value="">选一个模型，配置它的启动方式…</option>
-            {models.map((m) => (
+            {models
+              .filter((m) => !SPECIAL_FILE.test(m.path || m.id))
+              .map((m) => (
               <option key={m.id} value={m.id}>
                 {(m.display || m.id) + ` · ${m.kind}` + (m.status === "loaded" ? " · 已驻留" : "")}
               </option>
@@ -445,6 +490,40 @@ export default function Run() {
             </span>
           )}
         </div>
+
+        {pick && rec && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: "10px 12px",
+              border: "1px dashed var(--line)",
+              borderRadius: 10,
+            }}
+          >
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <b style={{ fontSize: 13 }}>智能推荐</b>
+              <button
+                className="btn sm"
+                onClick={() =>
+                  setLp({ ...lp, ctx: rec.ctx, kv_type: rec.kv, flash_attn: rec.flash, load_mode: rec.loadMode })
+                }
+              >
+                套用推荐
+              </button>
+            </div>
+            <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              <span className="tag">上下文 {Math.round(rec.ctx / 1024)}K</span>
+              <span className="tag">KV {rec.kv ? "Q8_0" : "默认 F16"}</span>
+              <span className="tag">Flash Attention {rec.flash === "on" ? "开" : "自动"}</span>
+              <span className="tag">加载方式 {rec.loadMode === "none" ? "总是 --no-mmap" : "自动"}</span>
+            </div>
+            <ul className="muted" style={{ margin: "8px 0 0", paddingLeft: 18, fontSize: 12, lineHeight: 1.75 }}>
+              {rec.why.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         {pick && (
           <>
@@ -634,7 +713,7 @@ export default function Run() {
           </div>
           {idleShown.map((m) => {
             // 草稿 / 投影文件不能单独加载，测速也会失败，直接不给按
-            const special = /dspark|dflash|draft|eagle|mtp|mmproj|projector/i.test(m.path || m.id);
+            const special = SPECIAL_FILE.test(m.path || m.id);
             return (
             <div className="tbl-r" key={m.id}>
               <div className="proc-name c-name">

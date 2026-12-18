@@ -255,7 +255,15 @@ export const api = {
       { id }
     ),
   saveModelParams: (p: { id: string; alias: string; ctx: number; gpu_layers: number; extra: string; restart: boolean }) =>
-    invoke<void>("save_model_params", p),
+    invoke<void>("save_model_params", {
+      id: p.id,
+      alias: p.alias,
+      ctx: p.ctx,
+      // Tauri 2 的命令参数按 camelCase 传，写成 gpu_layers 会报 missing required key
+      gpuLayers: p.gpu_layers,
+      extra: p.extra,
+      restart: p.restart,
+    }),
 
   /** 启动设置：上下文、加载方式、思考模式、Flash Attention、KV 缓存、高级参数 */
   launchParams: (id: string) =>
@@ -279,7 +287,17 @@ export const api = {
     think: string;
     extra: string;
     restart: boolean;
-  }) => invoke<void>("save_launch", p),
+  }) => invoke<void>("save_launch", {
+    id: p.id,
+    ctx: p.ctx,
+    // 多词参数必须 camelCase，否则后端报 missing required key loadMode
+    loadMode: p.load_mode,
+    flashAttn: p.flash_attn,
+    kvType: p.kv_type,
+    think: p.think,
+    extra: p.extra,
+    restart: p.restart,
+  }),
 
   gatewayStart: (port: number) => invoke<number>("gateway_start", { port }),
   gatewayStop: () => invoke<void>("gateway_stop"),
@@ -314,7 +332,7 @@ export const api = {
   ggufPeek: (path: string) => invoke<ModelFile>("gguf_peek", { path }),
   deleteModelFile: (path: string) => invoke<number>("delete_model_file", { path }),
   shellRun: (cwd: string, cmd: string, timeout_sec?: number) =>
-    invoke<ShellResult>("shell_run", { cwd, cmd, timeout_sec }),
+    invoke<ShellResult>("shell_run", { cwd, cmd, timeoutSec: timeout_sec }),
   saveB64: (dir: string, name: string, data: string) => invoke<string>("save_b64", { dir, name, data }),
   readB64: (path: string) => invoke<string>("read_b64", { path }),
 
