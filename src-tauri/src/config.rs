@@ -75,6 +75,9 @@ pub struct Settings {
     pub update_repo: String,
     /// 对外端口是否允许局域网访问（绑 0.0.0.0 而不是 127.0.0.1）
     pub allow_lan: bool,
+    /// 只允许加载这些模型（写 id 或 gguf 完整路径）；空 = 不限制。
+    /// 只想常驻一个大模型时用它：白名单外的模型既不自动加载，调用也会被拒绝。
+    pub only_load: Vec<String>,
     /// 每个模型的参数覆盖
     pub overrides: HashMap<String, ModelOverride>,
 }
@@ -136,6 +139,7 @@ impl Default for Settings {
             update_feed: String::new(),
             update_repo: "akai-2015/akai-ai-tool".into(),
             allow_lan: false,
+            only_load: Vec::new(),
             overrides: HashMap::new(),
         }
     }
@@ -144,8 +148,7 @@ impl Default for Settings {
 impl Settings {
     fn path() -> PathBuf {
         data_dir().join("settings.json")
-    }
-    pub fn load() -> Self {
+    }    pub fn load() -> Self {
         let mut s = match std::fs::read_to_string(Self::path()) {
             Ok(t) => serde_json::from_str(&t).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -186,5 +189,59 @@ impl Settings {
             .get(id)
             .map(|o| o.alias.trim().to_string())
             .unwrap_or_default()
+    }
+    /// 这个模型允不允许加载：白名单为空 = 全放行，否则只认名单里的 id / 路径（按文件名也算命中）
+    pub fn allows(&self, id: &str, path: &str) -> bool {
+        if self.only_load.is_empty() {
+            return true;
+        }
+        let base = |s: &str| -> String {
+            s.rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(s)
+                .trim_end_matches(".gguf")
+                .to_lowercase()
+        };
+        let want = base(path);
+        self.only_load.iter().any(|w| {
+            let w = w.trim();
+            !w.is_empty()
+                && (w.eq_ignore_ascii_case(id) || w.eq_ignore_ascii_case(path) || base(w) == want)
+        })
+    }
+}
+
+#[cfg(test)]
+mod only_load_tests {
+    use super::*;
+
+    fn s(only: Vec<&str>) -> Settings {
+        Settings {
+            only_load: only.into_iter().map(|x| x.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn empty_whitelist_allows_everything() {
+        let st = s(vec![]);
+        assert!(st.allows("Qwen3-4B", "D:\\AI-Models\\a\\Qwen3-4B.gguf"));
+    }
+
+    #[test]
+    fn whitelist_matches_path_and_basename() {
+        let st = s(vec!["D:\\AI-Models\\a\\Qwen3-4B-Q4_K_M.gguf"]);
+        assert!(st.allows("Qwen3-4B-Q4_K_M", "D:\\AI-Models\\a\\Qwen3-4B-Q4_K_M.gguf"));
+        // 大小写 / 反斜杠差异也算命中
+        assert!(st.allows(
+            "Qwen3-4B-Q4_K_M",
+            "d:/ai-models/a/qwen3-4b-q4_k_m.gguf"
+        ));
+    }
+
+    #[test]
+    fn other_models_are_rejected() {
+        let st = s(vec!["Qwen3-4B-Q4_K_M.gguf"]);
+        assert!(!st.allows("gemma-4-12b", "D:\\AI-Models\\b\\gemma-4-12b-IQ4_XS.gguf"));
     }
 }

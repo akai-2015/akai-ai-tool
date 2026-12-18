@@ -132,3 +132,21 @@ export const rankModels = <T extends ScoreInput>(models: T[], vramMB: number) =>
 /** 最优模型（没有可用显卡信息时按体积/量化挑） */
 export const bestModel = <T extends ScoreInput>(models: T[], vramMB: number): T | undefined =>
   rankModels(models, vramMB)[0];
+
+const baseName = (s?: string) =>
+  (s || "")
+    .replace(/[\\/]/g, "/")
+    .split("/")
+    .pop()!
+    .replace(/\.gguf$/i, "")
+    .toLowerCase();
+
+/**
+ * 「只加载」白名单过滤：设置里限定了只加载某个模型时，
+ * 其他模型不该出现在任何选择框里（选得到却加载不了最误导人）。
+ */
+export const allowedModels = <T extends ScoreInput>(models: T[], only: string[] | undefined): T[] => {
+  if (!only || only.length === 0) return models;
+  const wants = only.map(baseName).filter(Boolean);
+  return models.filter((m) => wants.includes(baseName(m.path || m.id)));
+};

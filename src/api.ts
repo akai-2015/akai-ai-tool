@@ -25,6 +25,8 @@ export interface Settings {
   preload_model: string;
   hf_endpoint: string;
   allow_lan: boolean;
+  /** 只允许加载的模型（id 或路径）；空数组 = 不限制 */
+  only_load: string[];
   model_dir: string;
   theme: string;
   update_feed: string;

@@ -910,7 +910,34 @@ async fn pre_evict_for_vram(sh: &Shared, keep: &str) {
 /// 确保某模型已驻留（必要时按 LRU 腾位置），返回 router 里的真实 id
 pub async fn ensure_loaded(sh: &Shared, want: &str) -> Result<String, String> {
     let t0 = std::time::Instant::now();
-    let hit = find_id(sh, want).await?;
+    let (hit, path) = {
+        let list = models(sh).await?;
+        let m = list
+            .iter()
+            .find(|m| matches(m, want))
+            .ok_or_else(|| format!("模型「{want}」不在服务目录中"))?;
+        (m.id.clone(), m.path.clone())
+    };
+    // 「只加载」白名单：名单外的模型一律不加载，免得局域网随便换个 model 名就把显存占满
+    {
+        let s = sh.settings.lock();
+        if !s.allows(&hit, &path) {
+            let names: Vec<String> = s
+                .only_load
+                .iter()
+                .map(|w| {
+                    std::path::Path::new(w)
+                        .file_stem()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_else(|| w.clone())
+                })
+                .collect();
+            return Err(format!(
+                "「{hit}」不在「只加载」名单里，当前只允许：{}（设置 → 模型 → 只加载指定模型）",
+                names.join("、")
+            ));
+        }
+    }
     match status_of(sh, &hit).await.as_deref() {
         Some("loaded") => {
             sh.last_used.lock().insert(hit.clone(), now_ms());

@@ -269,7 +269,14 @@ async fn service_start(app: AppHandle, shared: State<'_, Shared>) -> Result<u16,
     oplog::log("服务", &format!("启动服务 · 对外 {} · 内部 {}", sh.gateway.lock().as_ref().map(|g| g.port).unwrap_or(0), real));
     if let Ok(pre) = {
         let s = sh.settings.lock().clone();
-        Ok::<String, String>(s.preload_model)
+        // 只加载白名单里点了一个模型时，等同于「开机就把它驻留」，局域网第一个请求也就快了
+        Ok::<String, String>(if !s.preload_model.trim().is_empty() {
+            s.preload_model
+        } else if s.only_load.len() == 1 {
+            s.only_load[0].clone()
+        } else {
+            String::new()
+        })
     } {
         if !pre.trim().is_empty() {
             let _ = router::ensure_loaded(&sh, &pre).await;
@@ -1291,7 +1298,15 @@ pub fn run() {
                     match router::start(sh.clone(), rport).await {
                         Ok(real) => {
                             let _ = handle.emit("service", json!({ "running": true, "port": real }));
-                            let pre = sh.settings.lock().preload_model.clone();
+                            let s0 = sh.settings.lock().clone();
+                            // 只加载名单里只点了一个模型时，开机就把它驻留，省掉局域网第一个请求的冷启动
+                            let pre = if !s0.preload_model.trim().is_empty() {
+                                s0.preload_model
+                            } else if s0.only_load.len() == 1 {
+                                s0.only_load[0].clone()
+                            } else {
+                                String::new()
+                            };
                             if !pre.trim().is_empty() {
                                 let _ = router::ensure_loaded(&sh, &pre).await;
                             }

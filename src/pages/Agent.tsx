@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type FsEntry, type ModelInfo } from "../api";
-import { useApp, fmtSize, rankModels, SPECIAL_MODEL } from "../appctx";
+import { useApp, fmtSize, rankModels, allowedModels, SPECIAL_MODEL } from "../appctx";
 import { toast, Icon, I, poll } from "../ui";
 
 type Perm = "view" | "workspace" | "full";
@@ -33,7 +33,7 @@ const EXAMPLES = [
 ];
 
 export default function Agent() {
-  const { tick, env } = useApp();
+  const { tick, env, settings } = useApp();
   const [tasks, setTasks] = useState<Task[]>(read);
   const [active, setActive] = useState<string>(read()[0]?.id ?? "");
   const [folder, setFolder] = useState(read()[0]?.folder || "");
@@ -54,6 +54,8 @@ export default function Agent() {
   // 轮询闭包里拿不到最新 env，用 ref 存显存
   const vramRef = useRef(0);
   vramRef.current = env?.gpu?.vram_total ?? 0;
+  const onlyRef = useRef<string[] | undefined>(undefined);
+  onlyRef.current = settings?.only_load;
 
   const task = tasks.find((t) => t.id === active);
 
@@ -65,7 +67,10 @@ export default function Agent() {
       if (st.running) {
         // 最优模型排第一，默认就选它；草稿/投影文件不能单独跑，不列出来
         const list = rankModels(
-          (await api.listModels()).filter((m) => !SPECIAL_MODEL.test(m.path || m.id)),
+          allowedModels(
+            (await api.listModels()).filter((m) => !SPECIAL_MODEL.test(m.path || m.id)),
+            onlyRef.current
+          ),
           vramRef.current
         );
         setModels(list);

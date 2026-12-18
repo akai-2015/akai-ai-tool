@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, logOp, type ModelInfo } from "../api";
-import { useApp, rankModels, SPECIAL_MODEL } from "../appctx";
+import { useApp, rankModels, allowedModels, SPECIAL_MODEL } from "../appctx";
 import { toast, Icon, I, poll } from "../ui";
 
 type Msg = { role: "user" | "assistant"; content: string; think?: string };
@@ -25,7 +25,7 @@ const SUGGEST = [
 ];
 
 export default function Chat() {
-  const { tick, env } = useApp();
+  const { tick, env, settings } = useApp();
   const [convs, setConvs] = useState<Conv[]>(read);
   const [active, setActive] = useState<string>(read()[0]?.id ?? "");
   const [q, setQ] = useState("");
@@ -42,6 +42,9 @@ export default function Chat() {
   // env 在轮询闭包里可能是第一帧的 null，用 ref 每次都拿最新的显存
   const vramRef = useRef(0);
   vramRef.current = env?.gpu?.vram_total ?? 0;
+  // 轮询闭包里 settings 也是第一帧的，白名单要用最新的
+  const onlyRef = useRef<string[] | undefined>(undefined);
+  onlyRef.current = settings?.only_load;
 
   const conv = convs.find((c) => c.id === active);
 
@@ -54,7 +57,10 @@ export default function Chat() {
         // 草稿 / 投影文件不能单独对话，选了必报错，直接不列出来；
         // 排序按「最优模型」打分，第一个就是默认要用的那个
         const list = rankModels(
-          (await api.listModels()).filter((m) => !SPECIAL_MODEL.test(m.path || m.id)),
+          allowedModels(
+            (await api.listModels()).filter((m) => !SPECIAL_MODEL.test(m.path || m.id)),
+            onlyRef.current
+          ),
           vramRef.current
         );
         setModels(list);

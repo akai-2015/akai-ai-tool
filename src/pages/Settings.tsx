@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Settings as S, type UpdateInfo } from "../api";
-import { useApp } from "../appctx";
+import { useApp, rankModels } from "../appctx";
 import { toast } from "../ui";
 
 type Tab = "general" | "model" | "engine" | "api" | "advanced" | "about";
@@ -287,6 +287,31 @@ export default function Settings() {
                 当前 {env?.models.length ?? 0} 个模型 · 盘剩余 {env?.disk.free_gb ?? 0} GB
               </span>
             </div>
+          </div>
+
+          <div className="set-block">
+            <h3>只加载指定模型</h3>
+            <div className="set-item">
+              <span className="nm">只允许加载</span>
+              <div className="ctrl">
+                <select
+                  style={{ minWidth: 280 }}
+                  value={(draft.only_load ?? [])[0] ?? ""}
+                  onChange={(e) => set("only_load", e.target.value ? [e.target.value] : [])}
+                >
+                  <option value="">不限制（所有模型都能加载）</option>
+                  {rankModels(env?.models ?? [], env?.gpu.vram_total ?? 0).map((m) => (
+                    <option key={m.path} value={m.path}>
+                      {m.name} · {m.kind} · {m.quant || "未知量化"}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <p className="muted" style={{ fontSize: 12 }}>
+              选了一个之后，其他模型不参与加载：各页面的模型下拉里只剩它，局域网请求别的 model 会被直接拒绝并说明原因。
+              想恢复「谁都能加载」选回「不限制」。适合显存只够常驻一个大模型的情况。
+            </p>
           </div>
 
           <div className="set-block">
