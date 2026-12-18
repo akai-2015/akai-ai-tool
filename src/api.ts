@@ -25,6 +25,10 @@ export interface Settings {
   preload_model: string;
   hf_endpoint: string;
   allow_lan: boolean;
+  /** 对外接口的 API 密钥；空 = 不校验 */
+  api_key: string;
+  /** 本机（127.0.0.1）调用是否免密钥 */
+  api_key_local_free: boolean;
   /** 只允许加载的模型（id 或路径）；空数组 = 不限制 */
   only_load: string[];
   /** 预设加载：启动后自动驻留这些模型 */
@@ -345,6 +349,7 @@ export const api = {
   netInfo: () => invoke<{ allow_lan: boolean; lan_ip: string; port: number }>("net_info"),
   setAllowLan: (on: boolean) => invoke<{ allow_lan: boolean; port: number; lan_ip: string }>("set_allow_lan", { on }),
   setMaxLoaded: (n: number) => invoke<{ running: boolean; port: number | null; max: number }>("set_max_loaded", { n }),
+  genApiKey: () => invoke<string>("gen_api_key"),
 
   opLog: (kind: string, msg: string) => invoke<void>("op_log", { kind, msg }),
   opLogRead: (lines = 400) => invoke<string>("op_log_read", { lines }),

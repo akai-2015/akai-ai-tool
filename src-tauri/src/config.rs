@@ -80,6 +80,10 @@ pub struct Settings {
     pub only_load: Vec<String>,
     /// 预设加载：应用启动/重启服务后自动驻留这些模型（不影响其他模型能否按需加载）
     pub preload_models: Vec<String>,
+    /// 对外接口的 API 密钥；空 = 不校验（谁都能调）
+    pub api_key: String,
+    /// 本机（127.0.0.1 / ::1）调用是否免密钥
+    pub api_key_local_free: bool,
     /// 每个模型的参数覆盖
     pub overrides: HashMap<String, ModelOverride>,
 }
@@ -143,6 +147,8 @@ impl Default for Settings {
             allow_lan: false,
             only_load: Vec::new(),
             preload_models: Vec::new(),
+            api_key: String::new(),
+            api_key_local_free: true,
             overrides: HashMap::new(),
         }
     }

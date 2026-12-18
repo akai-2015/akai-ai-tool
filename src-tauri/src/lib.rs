@@ -146,6 +146,16 @@ fn save_settings(shared: State<'_, Shared>, settings: Settings) -> Result<(), St
     if old.theme != settings.theme {
         ch.push(format!("主题 → {}", settings.theme));
     }
+    if old.api_key != settings.api_key {
+        ch.push(if settings.api_key.trim().is_empty() {
+            "API 密钥已清除（接口不校验密钥）".into()
+        } else {
+            "API 密钥已更新".into()
+        });
+    }
+    if old.api_key_local_free != settings.api_key_local_free {
+        ch.push(format!("本机免密钥 {}", yn(settings.api_key_local_free)));
+    }
     if ch.is_empty() {
         oplog::log("设置", "保存设置（内容无变化）");
     } else {
@@ -155,8 +165,28 @@ fn save_settings(shared: State<'_, Shared>, settings: Settings) -> Result<(), St
     Ok(())
 }
 
-// ---------------- 操作日志 ----------------
+/// 生成一个随机 API 密钥：sk-akai- + 32 位十六进制。
+/// 不引第三方随机库，用标准库 RandomState（由操作系统随机种子派生）+ 时间/进程号搅一起。
+#[tauri::command]
+fn gen_api_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hex = String::with_capacity(32);
+    for i in 0u64..2 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(i);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.write_u32(std::process::id());
+        hex.push_str(&format!("{:016x}", h.finish()));
+    }
+    format!("sk-akai-{hex}")
+}
 
+// ---------------- 操作日志 ----------------
 #[tauri::command]
 fn op_log(kind: String, msg: String) {
     oplog::log(&kind, &msg);
@@ -1363,6 +1393,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            gen_api_key,
             env_report,
             service_start,
             service_stop,

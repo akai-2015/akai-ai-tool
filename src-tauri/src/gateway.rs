@@ -491,6 +491,86 @@ async fn health() -> Response {
     Json(json!({ "status": "ok", "service": "modeldeck" })).into_response()
 }
 
+/// 定长比较，避免按字符提前返回泄露密钥前缀
+fn same_key(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for i in 0..a.len() {
+        d |= a[i] ^ b[i];
+    }
+    d == 0
+}
+
+fn header_key(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        let v = v.trim();
+        if let Some(rest) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
+            return Some(rest.trim().to_string());
+        }
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        return Some(v.trim().to_string());
+    }
+    None
+}
+
+fn query_key(q: Option<&str>) -> Option<String> {
+    for kv in q?.split('&') {
+        if let Some(v) = kv.strip_prefix("api_key=") {
+            let v = v.replace("%2D", "-").replace("%2d", "-").replace("%5F", "_");
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// API 密钥校验：设置里填了密钥才生效；本机默认免密（可在设置里关掉）
+async fn auth_mw(
+    State(sh): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (key, local_free) = {
+        let s = sh.settings.lock();
+        (s.api_key.trim().to_string(), s.api_key_local_free)
+    };
+    if key.is_empty() {
+        return next.run(req).await;
+    }
+    // 浏览器的 CORS 预检、健康检查不带密钥，必须放行，否则前端和探活全挂
+    if req.method() == axum::http::Method::OPTIONS || req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    if addr.ip().is_loopback() && local_free {
+        return next.run(req).await;
+    }
+    let given = header_key(req.headers())
+        .or_else(|| query_key(req.uri().query()))
+        .unwrap_or_default();
+    if same_key(&given, &key) {
+        return next.run(req).await;
+    }
+    let who = who_with_name(who_label(addr));
+    let reason = if given.is_empty() { "未带密钥" } else { "密钥错误" };
+    crate::oplog::log(
+        "调用",
+        &format!("{who} 调用 {} 被拒绝（{reason}）", req.uri().path()),
+    );
+    json_err(
+        StatusCode::UNAUTHORIZED,
+        format!(
+            "API 密钥缺失或错误（{reason}）。请在请求头带 Authorization: Bearer <密钥>，密钥见「设置 → 服务端口 → API 密钥」。"
+        ),
+    )
+}
+
 pub async fn start(sh: Shared, port: u16) -> Result<GatewayHandle, String> {
     // 局域网开关打开时对外绑 0.0.0.0（手机 / 别的电脑能连），否则只给本机用
     let lan = sh.settings.lock().allow_lan;
@@ -504,6 +584,7 @@ pub async fn start(sh: Shared, port: u16) -> Result<GatewayHandle, String> {
         .route("/v1/completions", post(completions))
         .route("/health", get(health))
         .layer(tower_http::cors::CorsLayer::permissive())
+        .layer(axum::middleware::from_fn_with_state(sh.clone(), auth_mw))
         .with_state(sh);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tauri::async_runtime::spawn(async move {
@@ -543,8 +624,40 @@ mod call_log_tests {
     }
 
     #[test]
-    fn usage_is_parsed_from_openai_body() {
-        let b = br#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":8,"total_tokens":128}}"#;
+    fn api_key_compare_is_exact() {
+        assert!(same_key("sk-akai-ab", "sk-akai-ab"));
+        assert!(!same_key("sk-akai-ab", "sk-akai-abc"));
+        assert!(!same_key("sk-akai-ab", "sk-akai-ac"));
+        assert!(!same_key("", "sk-akai-ab"));
+    }
+
+    #[test]
+    fn api_key_read_from_bearer_and_x_api_key() {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer sk-akai-123".parse().unwrap());
+        assert_eq!(header_key(&h).as_deref(), Some("sk-akai-123"));
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "sk-akai-456".parse().unwrap());
+        assert_eq!(header_key(&h).as_deref(), Some("sk-akai-456"));
+        // 只给密钥、不加 Bearer 前缀也认，方便简单的脚本
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "sk-akai-789".parse().unwrap());
+        assert_eq!(header_key(&h).as_deref(), Some("sk-akai-789"));
+        assert_eq!(header_key(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn api_key_read_from_query() {
+        assert_eq!(
+            query_key(Some("foo=1&api_key=sk-akai-abc&x=2")).as_deref(),
+            Some("sk-akai-abc")
+        );
+        assert_eq!(query_key(Some("foo=1")), None);
+        assert_eq!(query_key(None), None);
+    }
+
+    #[test]
+    fn usage_is_parsed_from_openai_body() {        let b = br#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":8,"total_tokens":128}}"#;
         assert_eq!(usage_of(b), Some((120, 8)));
         // Ollama 的 /v1 返回同样带 usage；没有 usage 就不要瞎报
         assert_eq!(usage_of(br#"{"choices":[]}"#), None);

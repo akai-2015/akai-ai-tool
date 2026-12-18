@@ -26,8 +26,16 @@ export default function Settings() {
   const [newDir, setNewDir] = useState("");
   const [pickOnly, setPickOnly] = useState("");
   const [pickOnly2, setPickOnly2] = useState("");
+  const [keyShown, setKeyShown] = useState(false);
+  const [lanIp, setLanIp] = useState("");
 
   useEffect(() => setDraft(settings), [settings]);
+  useEffect(() => {
+    api
+      .netInfo()
+      .then((n) => setLanIp(n.lan_ip || ""))
+      .catch(() => {});
+  }, []);
   useEffect(() => {
     localStorage.setItem(UI, JSON.stringify(ui));
     document.documentElement.dataset.theme = ui.theme ?? "light";
@@ -558,6 +566,88 @@ export default function Settings() {
                   <i />
                 </span>
               </div>
+            </div>
+          </div>
+
+          <div className="set-block">
+            <h3>API 密钥</h3>
+            <div className="muted" style={{ marginBottom: 8 }}>
+              填了密钥后，局域网设备调用必须带 <code>Authorization: Bearer &lt;密钥&gt;</code>（也支持{" "}
+              <code>x-api-key</code> 或 <code>?api_key=</code>）。留空 = 不校验，同网段谁都能调。
+            </div>
+            <label className="field">
+              <span>密钥（当前 {draft.api_key?.trim() ? "已启用" : "未启用，接口不校验"}）</span>
+              <div className="row">
+                <input
+                  type={keyShown ? "text" : "password"}
+                  value={draft.api_key ?? ""}
+                  placeholder="点「生成」立即创建一个随机密钥"
+                  onChange={(e) => set("api_key", e.target.value)}
+                  style={{ flex: 1 }}
+                />
+                <button className="btn sm" onClick={() => setKeyShown((v) => !v)}>
+                  {keyShown ? "隐藏" : "显示"}
+                </button>
+                <button
+                  className="btn sm primary"
+                  onClick={async () => {
+                    try {
+                      const k = await api.genApiKey();
+                      set("api_key", k);
+                      setKeyShown(true);
+                      toast("已生成新密钥，记得点「保存设置」生效");
+                    } catch (e) {
+                      toast(`生成失败：${String(e)}`);
+                    }
+                  }}
+                >
+                  生成
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={!draft.api_key?.trim()}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(draft.api_key);
+                      toast("密钥已复制");
+                    } catch {
+                      setKeyShown(true);
+                      toast("复制被系统拦了，已切换成明文，手动选中复制");
+                    }
+                  }}
+                >
+                  复制
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={!draft.api_key}
+                  onClick={() => set("api_key", "")}
+                >
+                  清除
+                </button>
+              </div>
+            </label>
+            <div className="set-item">
+              <span className="nm">本机调用免密钥（本机 127.0.0.1 直连时不校验，方便本地脚本）</span>
+              <div className="ctrl">
+                <span
+                  className={`switch ${draft.api_key_local_free ? "on" : ""}`}
+                  onClick={() => set("api_key_local_free", !draft.api_key_local_free)}
+                >
+                  <i />
+                </span>
+              </div>
+            </div>
+            <div className="sunk mono" style={{ fontSize: 12, marginTop: 8 }}>
+              <div>
+                curl http://{lanIp || "127.0.0.1"}:{draft.service_port}/v1/chat/completions \
+              </div>
+              <div>{"  "}-H "Authorization: Bearer {draft.api_key?.trim() ? draft.api_key : "<密钥>"}" \</div>
+              <div>{"  "}-H "Content-Type: application/json" \</div>
+              <div>{'  -d \'{"model":"模型名","messages":[{"role":"user","content":"你好"}]}\''}</div>
+            </div>
+            <div className="muted">
+              密钥存在本机 settings.json 里（明文），改完点「保存设置」立即生效，不用重启服务；被拒绝的调用会记进操作日志，带 IP 和电脑名。
             </div>
           </div>
         </div>
