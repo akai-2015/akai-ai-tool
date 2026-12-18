@@ -257,6 +257,30 @@ export const api = {
   saveModelParams: (p: { id: string; alias: string; ctx: number; gpu_layers: number; extra: string; restart: boolean }) =>
     invoke<void>("save_model_params", p),
 
+  /** 启动设置：上下文、加载方式、思考模式、Flash Attention、KV 缓存、高级参数 */
+  launchParams: (id: string) =>
+    invoke<{
+      ctx: number;
+      ctx_override: number;
+      load_mode: string;
+      flash_attn: string;
+      kv_type: string;
+      think: string;
+      extra: string;
+      default_ctx: number;
+      default_parallel: number;
+    }>("model_params", { id }),
+  saveLaunch: (p: {
+    id: string;
+    ctx: number;
+    load_mode: string;
+    flash_attn: string;
+    kv_type: string;
+    think: string;
+    extra: string;
+    restart: boolean;
+  }) => invoke<void>("save_launch", p),
+
   gatewayStart: (port: number) => invoke<number>("gateway_start", { port }),
   gatewayStop: () => invoke<void>("gateway_stop"),
   gatewayState: () => invoke<{ running: boolean; port: number }>("gateway_state"),

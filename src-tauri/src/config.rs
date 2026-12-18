@@ -12,11 +12,32 @@ pub struct ModelOverride {
     pub gpu_layers: i32,
     #[serde(default)]
     pub extra: String,
+    /// 加载方式：空=自动，none=不加 mmap（整块读进内存），mmap=保留内存映射
+    #[serde(default)]
+    pub load_mode: String,
+    /// Flash Attention：空=自动，on=强制开，off=强制关
+    #[serde(default)]
+    pub flash_attn: String,
+    /// KV 缓存类型：空=模型默认（一般 F16），q8_0 / q4_0 省显存
+    #[serde(default)]
+    pub kv_type: String,
+    /// 思考模式：空=默认，off=关，low/mid/high=思考预算 1K/4K/不限
+    #[serde(default)]
+    pub think: String,
 }
 
 impl Default for ModelOverride {
     fn default() -> Self {
-        Self { alias: String::new(), ctx: 0, gpu_layers: 0, extra: String::new() }
+        Self {
+            alias: String::new(),
+            ctx: 0,
+            gpu_layers: 0,
+            extra: String::new(),
+            load_mode: String::new(),
+            flash_attn: String::new(),
+            kv_type: String::new(),
+            think: String::new(),
+        }
     }
 }
 
@@ -100,8 +121,10 @@ impl Default for Settings {
             service_port: 18080,
             router_port: 18200,
             max_loaded: 3,
-            default_ctx: 8192,
-            default_parallel: 2,
+            // 单会话就要拿满 16K：并发 1 + 上下文 16384。
+            // 老默认是「8K × 并发 2」，每槽只剩 8K，长提示词（全方位分析 8~11k）会被服务端拒绝
+            default_ctx: 16384,
+            default_parallel: 1,
             default_threads: 8,
             gpu_layers: 999,
             auto_start_service: true,
@@ -123,10 +146,23 @@ impl Settings {
         data_dir().join("settings.json")
     }
     pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
+        let mut s = match std::fs::read_to_string(Self::path()) {
             Ok(t) => serde_json::from_str(&t).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        // 老版本的默认值是「8K × 并发 2」，两个槽平分后每个会话只剩 8K
+        // （更早还是 4K），长提示词一律被拒。这里把原封不动的老默认值
+        // 迁到「16K × 并发 1」，让单个会话能用满 16384，用户自己改过的值不动。
+        if s.default_parallel == 2 && s.default_ctx == 8192 {
+            s.default_parallel = 1;
+            s.default_ctx = 16384;
+            let _ = s.save();
+            crate::oplog::log(
+                "设置",
+                "上下文默认值迁移：8K×并发2 → 16K×并发1（单会话可用满 16384，避免长提示词被截断）",
+            );
         }
+        s
     }
     pub fn save(&self) -> Result<(), String> {
         let t = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;

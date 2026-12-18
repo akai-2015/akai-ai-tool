@@ -74,6 +74,8 @@ export default function Monitor() {
   const tps = tick?.tps_total ?? models.reduce((a, m) => a + (m.tps || 0), 0);
 
   useEffect(() => {
+    // 每个 tick（2 秒一次）都要记一个点：以前依赖具体数值，
+    // 空闲时 CPU/显卡占用不变就不采样，曲线看起来只剩几个断续小短线
     const push = (arr: number[], v: number) => [...arr, v].slice(-N);
     setHist((h) => ({
       cpu: push(h.cpu, cpu?.pct ?? 0),
@@ -82,7 +84,8 @@ export default function Monitor() {
       vram: push(h.vram, gpu?.vram_total ? (gpu.vram_used / gpu.vram_total) * 100 : 0),
       tps: push(h.tps, tps),
     }));
-  }, [tick?.gpu.util, tick?.mem.pct, tick?.cpu.pct, tps]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tick]);
 
   const release = async () => {
     setReleasing(true);

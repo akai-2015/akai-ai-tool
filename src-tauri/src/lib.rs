@@ -364,10 +364,16 @@ async fn model_params(shared: State<'_, Shared>, id: String) -> Result<serde_jso
     Ok(json!({
         "alias": if o.alias.is_empty() { s.alias_for(&id) } else { o.alias },
         "ctx": s.ctx_for(&id),
+        "ctx_override": o.ctx,
         "gpu_layers": s.ngl_for(&id),
         "extra": o.extra,
+        "load_mode": o.load_mode,
+        "flash_attn": o.flash_attn,
+        "kv_type": o.kv_type,
+        "think": o.think,
         "default_ctx": s.default_ctx,
         "default_gpu_layers": s.gpu_layers,
+        "default_parallel": s.default_parallel,
     }))
 }
 
@@ -385,6 +391,8 @@ async fn save_model_params(
     let sh = shared.inner().clone();
     {
         let mut s = sh.settings.lock();
+        let old = s.overrides.get(&id).cloned().unwrap_or_default();
+        // 只改这里管的三项，加载方式/思考模式等启动开关保持原样
         s.overrides.insert(
             id.clone(),
             config::ModelOverride {
@@ -392,11 +400,64 @@ async fn save_model_params(
                 ctx,
                 gpu_layers,
                 extra,
+                ..old
             },
         );
         s.save()?;
     }
     oplog::log("模型", &format!("保存模型参数 {id} · ctx {ctx} · GPU 层 {gpu_layers}"));
+    if restart && router::is_running(&sh) {
+        let port = sh.settings.lock().router_port;
+        router::restart(sh.clone(), port).await?;
+        let _ = app.emit("service", json!({ "running": true, "port": port }));
+    }
+    Ok(())
+}
+
+/// 保存「启动设置」：上下文长度、加载方式、思考模式、Flash Attention、KV 缓存类型、高级参数。
+/// 这些都会写进 presets.ini，只有重启模型服务才对已驻留的模型生效。
+#[tauri::command]
+async fn save_launch(
+    app: AppHandle,
+    shared: State<'_, Shared>,
+    id: String,
+    ctx: u32,
+    load_mode: String,
+    flash_attn: String,
+    kv_type: String,
+    think: String,
+    extra: String,
+    restart: bool,
+) -> Result<(), String> {
+    let sh = shared.inner().clone();
+    {
+        let mut s = sh.settings.lock();
+        let old = s.overrides.get(&id).cloned().unwrap_or_default();
+        s.overrides.insert(
+            id.clone(),
+            config::ModelOverride {
+                ctx,
+                load_mode: load_mode.trim().to_string(),
+                flash_attn: flash_attn.trim().to_string(),
+                kv_type: kv_type.trim().to_string(),
+                think: think.trim().to_string(),
+                extra,
+                ..old
+            },
+        );
+        s.save()?;
+    }
+    oplog::log(
+        "模型",
+        &format!(
+            "保存启动设置 {id} · ctx {} · 加载方式 {} · 思考 {} · FA {} · KV {}",
+            if ctx == 0 { "自动".to_string() } else { ctx.to_string() },
+            if load_mode.is_empty() { "自动".to_string() } else { load_mode.clone() },
+            if think.is_empty() { "默认".to_string() } else { think.clone() },
+            if flash_attn.is_empty() { "自动".to_string() } else { flash_attn.clone() },
+            if kv_type.is_empty() { "默认".to_string() } else { kv_type.clone() },
+        ),
+    );
     if restart && router::is_running(&sh) {
         let port = sh.settings.lock().router_port;
         router::restart(sh.clone(), port).await?;
@@ -1291,6 +1352,7 @@ pub fn run() {
             unload_model,
             model_params,
             save_model_params,
+            save_launch,
             procs_list,
             proc_kill,
             set_max_loaded,

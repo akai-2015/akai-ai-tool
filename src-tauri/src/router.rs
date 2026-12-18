@@ -83,6 +83,7 @@ pub fn write_presets(sh: &Shared) -> Option<PathBuf> {
             if !o.alias.trim().is_empty() {
                 out.push_str(&format!("alias = {}\n", o.alias.trim()));
             }
+            out.push_str(&launch_lines(o));
             if !o.extra.trim().is_empty() {
                 out.push_str(&format!("{}\n", o.extra.trim()));
             }
@@ -98,8 +99,41 @@ pub fn write_presets(sh: &Shared) -> Option<PathBuf> {
     Some(p)
 }
 
-pub fn is_running(sh: &Shared) -> bool {
-    sh.service.lock().is_some()
+/// 把「加载方式 / 加速 / 思考模式」这些开关翻成 preset 里的参数行。
+/// llama-server 的 preset 就是「去掉 -- 的参数名 = 值」，这里只写已验证存在的参数。
+pub fn launch_lines(o: &config::ModelOverride) -> String {
+    let mut out = String::new();
+    match o.load_mode.trim() {
+        // 关掉 mmap：整块读进内存，机械盘上加载更稳，显存不够时也不会疯狂换页
+        "none" => out.push_str("load-mode = none\n"),
+        "mmap" => out.push_str("load-mode = mmap\n"),
+        _ => {}
+    }
+    let kv = o.kv_type.trim();
+    match o.flash_attn.trim() {
+        "on" => out.push_str("flash-attn = on\n"),
+        "off" if kv.is_empty() => out.push_str("flash-attn = off\n"),
+        _ => {}
+    }
+    if !kv.is_empty() {
+        // KV 量化必须开 Flash Attention，否则 llama.cpp 会直接报错
+        if o.flash_attn.trim() != "on" {
+            out.push_str("flash-attn = on\n");
+        }
+        out.push_str(&format!("cache-type-k = {kv}\ncache-type-v = {kv}\n"));
+    }
+    match o.think.trim() {
+        // 关掉思考：思考预算 0 = 立刻结束思考
+        "off" => out.push_str("reasoning-budget = 0\n"),
+        "low" => out.push_str("reasoning-budget = 1024\n"),
+        "mid" => out.push_str("reasoning-budget = 4096\n"),
+        "high" => out.push_str("reasoning-budget = -1\n"),
+        _ => {}
+    }
+    out
+}
+
+pub fn is_running(sh: &Shared) -> bool {    sh.service.lock().is_some()
 }
 
 pub fn stop(sh: &Shared) {
@@ -193,8 +227,6 @@ async fn start_locked(sh: Shared, port_hint: u16) -> Result<u16, String> {
             .arg("127.0.0.1")
             .arg("--port")
             .arg(port.to_string())
-            .arg("-c")
-            .arg(s.default_ctx.saturating_mul(s.default_parallel.max(1)).to_string())
             .arg("-ngl")
             .arg(s.gpu_layers.to_string())
             .arg("-t")
@@ -204,6 +236,12 @@ async fn start_locked(sh: Shared, port_hint: u16) -> Result<u16, String> {
             .arg("--no-models-autoload")
             .arg("--log-verbosity")
             .arg("2");
+        // 有 preset 时不传全局 -c：-c 会覆盖每个模型自己的 ctx-size，
+        // 界面上给单个模型设的上下文长度就失效了（preset 里每个模型都写了 ctx-size）
+        if preset.is_none() {
+            cmd.arg("-c")
+                .arg(s.default_ctx.saturating_mul(s.default_parallel.max(1)).to_string());
+        }
         if let Some(p) = &preset {
             cmd.arg("--models-preset").arg(p);
         }
@@ -709,6 +747,11 @@ fn explain_load_error(raw: &str) -> String {
         Some("显存不足：先卸载别的模型，或把上下文长度 / GPU 层数调小")
     } else if low.contains("no such file") || low.contains("failed to open") {
         Some("模型文件或 mmproj 打不开（路径不对或被删了）")
+    } else if low.contains("common_init_") || low.contains("failed to load model") {
+        Some(
+            "模型初始化失败：先确认它是文本对话模型（视频/图像生成类 gguf 跑不了），\
+             再去「引擎」页更新 llama.cpp 运行库，或换个量化版本",
+        )
     } else {
         None
     };
@@ -881,6 +924,30 @@ use std::os::windows::process::CommandExt;
 #[cfg(test)]
 mod unload_and_load_tests {
     use super::*;
+
+    #[test]
+    fn launch_lines_map_switches_to_preset() {
+        // 默认全自动 → 不往 preset 里塞任何东西，保持 llama.cpp 自己的默认
+        let plain = config::ModelOverride::default();
+        assert!(launch_lines(&plain).is_empty());
+
+        let o = config::ModelOverride {
+            load_mode: "none".into(),
+            kv_type: "q8_0".into(),
+            think: "mid".into(),
+            ..Default::default()
+        };
+        let s = launch_lines(&o);
+        assert!(s.contains("load-mode = none"));
+        assert!(s.contains("cache-type-k = q8_0"));
+        assert!(s.contains("cache-type-v = q8_0"));
+        // KV 量化必须带 Flash Attention，用户没选也要自动补上
+        assert!(s.contains("flash-attn = on"));
+        assert!(s.contains("reasoning-budget = 4096"));
+
+        let off = config::ModelOverride { think: "off".into(), ..Default::default() };
+        assert!(launch_lines(&off).contains("reasoning-budget = 0"));
+    }
 
     fn mi(id: &str, display: &str, path: &str) -> ModelInfo {
         ModelInfo {

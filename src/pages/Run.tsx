@@ -5,6 +5,38 @@ import { MODEL_FILTERS, modelMatches } from "../modelkind";
 import { Icon, I, toast, poll } from "../ui";
 import { bench, getTps, putTps, tpsLevel } from "../perf";
 
+const CTX_OPTS: [string, string][] = [
+  ["0", "自动"],
+  ["8192", "8K"],
+  ["16384", "16K"],
+  ["32768", "32K"],
+  ["65536", "64K"],
+  ["131072", "128K"],
+  ["262144", "256K"],
+];
+const LOAD_OPTS: [string, string][] = [
+  ["", "自动"],
+  ["none", "总是加 --no-mmap"],
+  ["mmap", "不加（保留 mmap）"],
+];
+const THINK_OPTS: [string, string][] = [
+  ["", "默认"],
+  ["off", "关"],
+  ["low", "低"],
+  ["mid", "中"],
+  ["high", "高"],
+];
+const FA_OPTS: [string, string][] = [
+  ["", "自动"],
+  ["on", "开"],
+  ["off", "关"],
+];
+const KV_OPTS: [string, string][] = [
+  ["", "默认 F16"],
+  ["q8_0", "Q8_0"],
+  ["q4_0", "Q4_0"],
+];
+
 export default function Run() {
   const { env, settings, tick, save, refresh } = useApp();
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -20,6 +52,13 @@ export default function Run() {
     port: 0,
   });
   const [lanBusy, setLanBusy] = useState(false);
+
+  /** 启动设置：选中的模型 + 它的启动参数（上下文、加载方式、思考模式、加速、高级参数） */
+  type Launch = { ctx: number; load_mode: string; flash_attn: string; kv_type: string; think: string; extra: string };
+  const [pick, setPick] = useState("");
+  const [lp, setLp] = useState<Launch>({ ctx: 0, load_mode: "", flash_attn: "", kv_type: "", think: "", extra: "" });
+  const [lpBusy, setLpBusy] = useState(false);
+  const [showAdv, setShowAdv] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -39,6 +78,45 @@ export default function Run() {
     return poll(load, 6000);
   }, [load]);
 
+  /** 选中模型后拉它的启动参数；模型列表刷新时也顺手同步一次 */
+  useEffect(() => {
+    if (!pick) return;
+    let dead = false;
+    api
+      .launchParams(pick)
+      .then((p) => {
+        if (dead) return;
+        setLp({
+          ctx: p.ctx_override || 0,
+          load_mode: p.load_mode || "",
+          flash_attn: p.flash_attn || "",
+          kv_type: p.kv_type || "",
+          think: p.think || "",
+          extra: p.extra || "",
+        });
+      })
+      .catch(() => {});
+    return () => {
+      dead = true;
+    };
+  }, [pick]);
+
+  const saveLaunch = async (restart: boolean) => {
+    if (!pick) return;
+    setLpBusy(true);
+    try {
+      await api.saveLaunch({ id: pick, ...lp, restart });
+      toast(restart ? "启动设置已保存，模型服务正在重启" : "启动设置已保存，重启服务后生效");
+      if (restart) {
+        await load();
+        await refresh();
+      }
+    } catch (e) {
+      toast(String(e));
+    }
+    setLpBusy(false);
+  };
+
   const tpsOf = (id: string) => tick?.models.find((m) => m.id === id)?.tps ?? 0;
   const loaded = useMemo(() => models.filter((m) => m.status === "loaded"), [models]);
   const loading = useMemo(() => models.filter((m) => m.status === "loading"), [models]);
@@ -54,6 +132,7 @@ export default function Run() {
   /** 估算显存吃掉总显存 92% 以上，基本装不下，需要提示 */
   const overVram = (mb: number) => vramTotal > 0 && mb > vramTotal * 0.92;
   const max = settings?.max_loaded ?? 3;
+  const pickModel = useMemo(() => models.find((m) => m.id === pick), [models, pick]);
 
   const start = async () => {
     setStarting(true);
@@ -335,6 +414,168 @@ export default function Run() {
           ))}
         </div>
       )}
+
+      <div className="section-h">
+        <h2>启动设置</h2>
+        <span className="muted">
+          上下文、加载方式、思考模式存到这个模型身上，重启模型服务后生效
+        </span>
+      </div>
+
+      <div className="panel" style={{ padding: "14px 16px" }}>
+        <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <select
+            className="inp"
+            style={{ minWidth: 320 }}
+            value={pick}
+            onChange={(e) => setPick(e.target.value)}
+          >
+            <option value="">选一个模型，配置它的启动方式…</option>
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {(m.display || m.id) + ` · ${m.kind}` + (m.status === "loaded" ? " · 已驻留" : "")}
+              </option>
+            ))}
+          </select>
+          {pick && pickModel && (
+            <span className="muted" style={{ fontSize: 12 }}>
+              {pickModel.size_mb ? fmtSize(pickModel.size_mb) : ""}
+              {pickModel.n_ctx_train ? ` · 模型最长支持 ${Math.round(pickModel.n_ctx_train / 1024)}K` : ""}
+              {` · 单槽上下文 ${Math.round((lp.ctx || settings?.default_ctx || 0) / 1024)}K`}
+            </span>
+          )}
+        </div>
+
+        {pick && (
+          <>
+            <div style={{ marginTop: 14 }}>
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+                <b style={{ fontSize: 13 }}>上下文长度</b>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  整个模型一个会话用满这个长度（并发 1）；越长越能读长文档，但更占显存
+                </span>
+              </div>
+              <div className="filters" style={{ margin: "8px 0 0" }}>
+                {CTX_OPTS.map(([v, label]) => (
+                  <button
+                    key={v}
+                    className={`chip ${(lp.ctx || 0) === Number(v) ? "on" : ""}`}
+                    onClick={() => setLp({ ...lp, ctx: Number(v) })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ marginTop: 14 }}>
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+                <b style={{ fontSize: 13 }}>加载方式</b>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  关掉 mmap 会整块读进内存，机械硬盘上更稳，但要多留一份内存
+                </span>
+              </div>
+              <div className="filters" style={{ margin: "8px 0 0" }}>
+                {LOAD_OPTS.map(([v, label]) => (
+                  <button
+                    key={v}
+                    className={`chip ${lp.load_mode === v ? "on" : ""}`}
+                    onClick={() => setLp({ ...lp, load_mode: v })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ marginTop: 14 }}>
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+                <b style={{ fontSize: 13 }}>思考模式</b>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  先想再答，更准但更慢；只有带思考能力的模型（Qwen3 等）才有效
+                </span>
+              </div>
+              <div className="filters" style={{ margin: "8px 0 0" }}>
+                {THINK_OPTS.map(([v, label]) => (
+                  <button
+                    key={v}
+                    className={`chip ${lp.think === v ? "on" : ""}`}
+                    onClick={() => setLp({ ...lp, think: v })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ marginTop: 14 }}>
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+                <b style={{ fontSize: 13 }}>推理加速</b>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  KV 量化能省显存，但必须开 Flash Attention
+                </span>
+              </div>
+              <div className="row" style={{ gap: 18, marginTop: 8, flexWrap: "wrap" }}>
+                <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    Flash Attention
+                  </span>
+                  {FA_OPTS.map(([v, label]) => (
+                    <button
+                      key={v}
+                      className={`chip ${lp.flash_attn === v ? "on" : ""}`}
+                      onClick={() => setLp({ ...lp, flash_attn: v })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    KV 缓存
+                  </span>
+                  {KV_OPTS.map(([v, label]) => (
+                    <button
+                      key={v}
+                      className={`chip ${lp.kv_type === v ? "on" : ""}`}
+                      onClick={() => setLp({ ...lp, kv_type: v })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ marginTop: 14 }}>
+              <button className="btn sm ghost" onClick={() => setShowAdv(!showAdv)}>
+                {showAdv ? "▾" : "▸"} 高级：启动参数
+              </button>
+              {showAdv && (
+                <textarea
+                  className="inp"
+                  style={{ width: "100%", height: 84, marginTop: 8, fontFamily: "var(--mono)", fontSize: 12 }}
+                  placeholder="一行一个参数，例如：&#10;--mlock&#10;--no-warmup&#10;--rope-scaling yarn"
+                  value={lp.extra}
+                  onChange={(e) => setLp({ ...lp, extra: e.target.value })}
+                />
+              )}
+            </div>
+
+            <div className="row" style={{ gap: 8, marginTop: 14 }}>
+              <button className="btn sm" disabled={lpBusy} onClick={() => saveLaunch(false)}>
+                保存
+              </button>
+              <button className="btn sm primary" disabled={lpBusy} onClick={() => saveLaunch(true)}>
+                {lpBusy ? "保存中…" : "保存并重启服务"}
+              </button>
+              <span className="muted" style={{ fontSize: 11.5 }}>
+                重启会卸载当前所有模型，之后点「加载」按新设置重新加载
+              </span>
+            </div>
+          </>
+        )}
+      </div>
 
       <div className="section-h">
         <h2>全部模型</h2>
