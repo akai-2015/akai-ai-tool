@@ -323,6 +323,10 @@ export default function Settings() {
                   value={draft.default_ctx}
                   onChange={(e) => set("default_ctx", Number(e.target.value))}
                 />
+                <span className="muted">
+                  每个并发会话可用；{draft.default_parallel || 1} 路并行时服务端总上下文自动 ×
+                  {draft.default_parallel || 1}
+                </span>
               </div>
             </div>
             <div className="set-item">

@@ -70,7 +70,11 @@ pub fn write_presets(sh: &Shared) -> Option<PathBuf> {
             out.push_str(&format!("mmproj = {}\n", mp));
         }
         let ctx = o.map(|o| o.ctx).filter(|v| *v > 0).unwrap_or(s.default_ctx);
-        out.push_str(&format!("ctx-size = {ctx}\n"));
+        // llama.cpp 的 ctx-size 是整个实例的总上下文，会被 parallel 个并发槽平分；
+        // 界面上填的「上下文长度」是一个会话能用的量，所以这里按并发数放大，
+        // 否则设 8192 + 并发 2 时每个会话只剩 4096，长提示词会被服务端拒绝
+        let total_ctx = ctx.saturating_mul(s.default_parallel.max(1));
+        out.push_str(&format!("ctx-size = {total_ctx}\n"));
         let ngl = o.map(|o| o.gpu_layers).filter(|v| *v != 0).unwrap_or(s.gpu_layers);
         out.push_str(&format!("n-gpu-layers = {ngl}\n"));
         out.push_str(&format!("threads = {}\n", s.default_threads));
@@ -190,7 +194,7 @@ async fn start_locked(sh: Shared, port_hint: u16) -> Result<u16, String> {
             .arg("--port")
             .arg(port.to_string())
             .arg("-c")
-            .arg(s.default_ctx.to_string())
+            .arg(s.default_ctx.saturating_mul(s.default_parallel.max(1)).to_string())
             .arg("-ngl")
             .arg(s.gpu_layers.to_string())
             .arg("-t")
@@ -475,11 +479,30 @@ async fn status_of(sh: &Shared, id: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-pub async fn unload(sh: &Shared, id: &str) -> Result<(), String> {
-    let port = {
-        let g = sh.service.lock();
-        g.as_ref().map(|s| s.port).ok_or("服务未启动")?
-    };
+/// router 的错误体是 {"error":{"message":"model is not found"}}，直接丢给界面很难看
+fn err_message(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        let s = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("message").and_then(|m| m.as_str()));
+        if let Some(s) = s {
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    let t = body.trim();
+    if t.is_empty() {
+        "（服务没有返回内容）".to_string()
+    } else {
+        t.chars().take(300).collect()
+    }
+}
+
+/// 往 router 发卸载请求，失败时带上 HTTP 状态码，好判断是不是「model is not found」
+async fn post_unload(sh: &Shared, port: u16, id: &str) -> Result<(), (u16, String)> {
     let r = sh
         .http
         .post(format!("http://127.0.0.1:{port}/models/unload"))
@@ -487,13 +510,71 @@ pub async fn unload(sh: &Shared, id: &str) -> Result<(), String> {
         .timeout(Duration::from_secs(60))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
-    if !r.status().is_success() {
-        return Err(format!("卸载失败：{}", r.text().await.unwrap_or_default()));
+        .map_err(|e| (0, format!("卸载请求失败：{e}")))?;
+    if r.status().is_success() {
+        return Ok(());
     }
-    sh.stats.lock().remove(id);
-    sh.last_used.lock().remove(id);
-    Ok(())
+    let code = r.status().as_u16();
+    let body = r.text().await.unwrap_or_default();
+    Err((code, err_message(&body)))
+}
+
+/// 卸载请求返回这两种错时，其实已经没有东西需要卸了（模型不在目录里 / 本来就没驻留）
+fn benign_unload_error(code: u16, msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    code == 404
+        || (code == 400 && (low.contains("not found") || low.contains("not running")))
+        || msg.contains("不存在")
+        || msg.contains("未运行")
+}
+
+/// 卸载驻留模型。界面可能传来 router id、别名、甚至 gguf 的完整路径，
+/// 而 router 的 /models/unload 只认它自己的 id 且大小写敏感——这里统一先解析再发。
+pub async fn unload(sh: &Shared, id: &str) -> Result<(), String> {
+    let port = {
+        let g = sh.service.lock();
+        g.as_ref().map(|s| s.port).ok_or("服务未启动")?
+    };
+    let want = id.trim().to_string();
+    if want.is_empty() {
+        return Err("模型 id 为空".to_string());
+    }
+    let resolved = find_id(sh, &want).await.ok();
+    let mut cands: Vec<String> = vec![want.clone()];
+    if let Some(rid) = &resolved {
+        if rid != &want {
+            cands.push(rid.clone());
+        }
+    }
+    let mut not_found = true;
+    let mut last = String::new();
+    for cand in &cands {
+        match post_unload(sh, port, cand).await {
+            Ok(()) => {
+                sh.stats.lock().remove(&want);
+                sh.last_used.lock().remove(&want);
+                if let Some(rid) = &resolved {
+                    sh.stats.lock().remove(rid);
+                    sh.last_used.lock().remove(rid);
+                }
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                if !benign_unload_error(code, &msg) {
+                    not_found = false;
+                    last = msg;
+                }
+            }
+        }
+    }
+    if not_found && last.is_empty() {
+        // 服务目录里没有这个模型（或它本来就没驻留）：当作已卸载，别让界面弹红字
+        sh.stats.lock().remove(&want);
+        sh.last_used.lock().remove(&want);
+        crate::oplog::log("模型", &format!("卸载 {want}：服务里没有该模型，按已卸载处理"));
+        return Ok(());
+    }
+    Err(format!("卸载失败：{last}"))
 }
 
 async fn evict_for(sh: &Shared, keep: &str) -> Result<(), String> {
@@ -515,7 +596,13 @@ async fn evict_for(sh: &Shared, keep: &str) -> Result<(), String> {
         };
         match victim {
             Some(v) => {
-                unload(sh, &v).await?;
+                // 腾位置失败不要直接放弃加载：确认它是否真的还驻留着再说
+                if let Err(e) = unload(sh, &v).await {
+                    crate::oplog::log("模型", &format!("腾位置时卸载 {v} 失败：{e}"));
+                    if status_of(sh, &v).await.as_deref() == Some("loaded") {
+                        return Err(format!("无法腾出驻留名额：{e}"));
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
             None => return Ok(()),
@@ -604,10 +691,113 @@ fn load_failure_reason() -> Option<String> {
     })
 }
 
+/// 把 llama.cpp 的原始报错翻译成人能看懂的原因，原始文本附在括号里备查
+fn explain_load_error(raw: &str) -> String {
+    let mut r = raw.trim().to_string();
+    if r.chars().count() > 300 {
+        r = r.chars().take(300).collect::<String>() + "…";
+    }
+    let low = r.to_lowercase();
+    let hint = if low.contains("invalid number of dimensions") || low.contains("patch_embedding") {
+        Some("这个 gguf 不是文本对话模型（图像/视频生成等），llama.cpp 服务端加载不了")
+    } else if low.contains("key not found in model") || low.contains("unknown model architecture") {
+        Some("这个 gguf 和当前 llama.cpp 运行库不兼容，去「引擎」页更新运行库或换个量化版本")
+    } else if low.contains("out of memory")
+        || low.contains("unable to allocate")
+        || low.contains("failed to allocate")
+    {
+        Some("显存不足：先卸载别的模型，或把上下文长度 / GPU 层数调小")
+    } else if low.contains("no such file") || low.contains("failed to open") {
+        Some("模型文件或 mmproj 打不开（路径不对或被删了）")
+    } else {
+        None
+    };
+    match hint {
+        Some(h) if r.is_empty() => h.to_string(),
+        Some(h) => format!("{h}（{r}）"),
+        None => r,
+    }
+}
+
+/// 一次加载尝试的结果：msg 给人看，retry 表示「换掉别的驻留模型重试可能有用」
+struct LoadFailure {
+    msg: String,
+    retry: bool,
+}
+
+/// 真正发加载请求并等到 loaded / 失败
+async fn load_once(sh: &Shared, hit: &str) -> Result<(), LoadFailure> {
+    evict_for(sh, hit)
+        .await
+        .map_err(|e| LoadFailure { msg: e, retry: false })?;
+    let port = {
+        let g = sh.service.lock();
+        match g.as_ref() {
+            Some(s) => s.port,
+            None => {
+                return Err(LoadFailure {
+                    msg: "服务未启动".to_string(),
+                    retry: false,
+                })
+            }
+        }
+    };
+    let r = sh
+        .http
+        .post(format!("http://127.0.0.1:{port}/models/load"))
+        .json(&json!({ "model": hit }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| LoadFailure {
+            msg: format!("加载请求失败：{e}"),
+            retry: false,
+        })?;
+    if !r.status().is_success() {
+        let msg = r.text().await.unwrap_or_default();
+        // router 正在加载同一个模型时会报错，这种情况继续等就行
+        let st = status_of(sh, hit).await;
+        if !matches!(st.as_deref(), Some("loading") | Some("loaded")) {
+            return Err(LoadFailure {
+                msg: format!("加载「{hit}」失败：{}", explain_load_error(&msg)),
+                retry: true,
+            });
+        }
+    }
+    // 轮询直到 loaded
+    for _ in 0..240 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        match status_of(sh, hit).await.as_deref() {
+            Some("loaded") => return Ok(()),
+            Some("unloaded") => {
+                let msg = match load_failure_reason() {
+                    Some(w) => format!("「{hit}」加载失败：{}", explain_load_error(&w)),
+                    None => format!("「{hit}」加载后被卸载，可能是显存不足"),
+                };
+                return Err(LoadFailure { msg, retry: true });
+            }
+            _ => {}
+        }
+    }
+    Err(LoadFailure {
+        msg: format!("「{hit}」加载超时"),
+        retry: false,
+    })
+}
+
+/// 找最久没用到的驻留模型（用于腾显存）
+async fn evict_lru(sh: &Shared, keep: &str) -> Option<String> {
+    let list = models(sh).await.ok()?;
+    let lu = sh.last_used.lock();
+    list.iter()
+        .filter(|m| m.status == "loaded" && m.id != keep)
+        .min_by_key(|m| lu.get(&m.id).copied().unwrap_or(0))
+        .map(|m| m.id.clone())
+}
+
 /// 确保某模型已驻留（必要时按 LRU 腾位置），返回 router 里的真实 id
 pub async fn ensure_loaded(sh: &Shared, want: &str) -> Result<String, String> {
     let hit = find_id(sh, want).await?;
-    let mut started = false;
     match status_of(sh, &hit).await.as_deref() {
         Some("loaded") => {
             sh.last_used.lock().insert(hit.clone(), now_ms());
@@ -615,60 +805,45 @@ pub async fn ensure_loaded(sh: &Shared, want: &str) -> Result<String, String> {
         }
         Some("loading") => { /* 继续等 */ }
         _ => {
-            started = true;
             crate::oplog::log("模型", &format!("加载模型 {hit}"));
-            evict_for(sh, &hit).await?;
-            let port = {
-                let g = sh.service.lock();
-                g.as_ref().map(|s| s.port).ok_or("服务未启动")?
+        }
+    }
+    let mut first = match load_once(sh, &hit).await {
+        Ok(()) => None,
+        Err(e) => Some(e),
+    };
+    let retry_msg = first
+        .as_ref()
+        .filter(|e| e.retry)
+        .map(|e| e.msg.clone());
+    if let Some(emsg) = retry_msg {
+        // 大多数「模型加载不上」其实是显存被别的驻留模型占满：卸掉最久没用的再试一次
+        if let Some(v) = evict_lru(sh, &hit).await {
+            crate::oplog::log(
+                "模型",
+                &format!("{emsg}，先卸载 {v} 腾显存再试一次"),
+            );
+            if let Err(e2) = unload(sh, &v).await {
+                crate::oplog::log("模型", &format!("腾显存时卸载 {v} 失败：{e2}"));
+            }
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            first = match load_once(sh, &hit).await {
+                Ok(()) => None,
+                Err(e2) => Some(e2),
             };
-            let r = sh
-                .http
-                .post(format!("http://127.0.0.1:{port}/models/load"))
-                .json(&json!({ "model": hit }))
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await
-                .map_err(|e| format!("加载请求失败：{e}"))?;
-            if !r.status().is_success() {
-                let msg = r.text().await.unwrap_or_default();
-                // router 正在加载同一个模型时会报错，这种情况继续等就行
-                let st = status_of(sh, &hit).await;
-                if !matches!(st.as_deref(), Some("loading") | Some("loaded")) {
-                    return Err(format!("加载「{hit}」失败：{msg}"));
-                }
-            }
         }
     }
-    // 轮询直到 loaded
-    for _ in 0..240 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        match status_of(sh, &hit).await.as_deref() {
-            Some("loaded") => {
-                sh.last_used.lock().insert(hit.clone(), now_ms());
-                if started {
-                    crate::oplog::log("模型", &format!("模型 {hit} 已就绪"));
-                }
-                return Ok(hit);
-            }
-            Some("unloaded") => {
-                let why = load_failure_reason();
-                match why {
-                    Some(w) => {
-                        crate::oplog::log("模型", &format!("加载 {hit} 失败：{w}"));
-                        return Err(format!("「{hit}」加载失败：{w}"));
-                    }
-                    None => {
-                        crate::oplog::log("模型", &format!("加载 {hit} 失败：加载后被卸载"));
-                        return Err(format!("「{hit}」加载后又被卸载，可能是显存不足"));
-                    }
-                }
-            }
-            _ => {}
+    match first {
+        None => {
+            sh.last_used.lock().insert(hit.clone(), now_ms());
+            crate::oplog::log("模型", &format!("模型 {hit} 已就绪"));
+            Ok(hit)
+        }
+        Some(e) => {
+            crate::oplog::log("模型", &format!("加载 {hit} 失败：{}", e.msg));
+            Err(e.msg)
         }
     }
-    crate::oplog::log("模型", &format!("加载 {hit} 超时（120 秒）"));
-    Err(format!("「{hit}」加载超时"))
 }
 
 /// 本机 llama-server 版本/build
@@ -702,3 +877,96 @@ pub fn local_build(sh: &Shared) -> String {
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+#[cfg(test)]
+mod unload_and_load_tests {
+    use super::*;
+
+    fn mi(id: &str, display: &str, path: &str) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            display: display.to_string(),
+            status: "loaded".to_string(),
+            kind: "chat".to_string(),
+            size_mb: 0,
+            n_params: 0,
+            ftype: String::new(),
+            quant: String::new(),
+            n_ctx_train: 0,
+            ctx: 8192,
+            path: path.to_string(),
+            child_port: None,
+            vram_mb: 0,
+            vram_est: true,
+            tps: 0.0,
+            tokens_total: 0,
+        }
+    }
+
+    #[test]
+    fn err_message_unwraps_router_error_body() {
+        let body = r#"{"error":{"code":400,"message":"model is not found","type":"invalid_request_error"}}"#;
+        assert_eq!(err_message(body), "model is not found");
+        assert_eq!(err_message(" plain text "), "plain text");
+        assert_eq!(err_message(""), "（服务没有返回内容）");
+    }
+
+    #[test]
+    fn unload_accepts_full_path_and_alias() {
+        // 模型页的「卸载」按钮传的是 gguf 完整路径，router id 是另一套写法
+        let m = mi(
+            "Qwen3.8-27B-Uncensored-IQ2_M",
+            "我的27B",
+            r"D:\AI-Models\JonathanColetti__Qwen3.8-27B-Uncensored-GGUF\Qwen3.8-27B-Uncensored-IQ2_M.gguf",
+        );
+        assert!(matches(&m, "Qwen3.8-27B-Uncensored-IQ2_M"));
+        assert!(matches(&m, "我的27B"));
+        assert!(matches(
+            &m,
+            r"D:\AI-Models\JonathanColetti__Qwen3.8-27B-Uncensored-GGUF\Qwen3.8-27B-Uncensored-IQ2_M.gguf"
+        ));
+        assert!(matches(
+            &m,
+            "D:/AI-Models/JonathanColetti__Qwen3.8-27B-Uncensored-GGUF/Qwen3.8-27B-Uncensored-IQ2_M.gguf"
+        ));
+        // 别名或路径都不会直接命中 router，必须先解析
+        assert!(!matches(&m, "no-such-model"));
+    }
+
+    #[test]
+    fn explain_maps_image_models() {
+        let raw = "tensor 'patch_embedding.weight' has invalid number of dimensions: 5 > 4";
+        let e = explain_load_error(raw);
+        assert!(e.contains("不是文本对话模型"), "{e}");
+        assert!(e.contains("patch_embedding"), "{e}");
+    }
+
+    #[test]
+    fn explain_maps_incompatible_gguf_and_oom() {
+        let e = explain_load_error("error loading model hyperparameters: key not found in model: qwen3vl.context_length");
+        assert!(e.contains("不兼容"), "{e}");
+        let o = explain_load_error("failed to allocate compute buffers: out of memory");
+        assert!(o.contains("显存不足"), "{o}");
+        // 认不出来的错误原样返回，不要瞎猜
+        let u = explain_load_error("something weird happened");
+        assert_eq!(u, "something weird happened");
+    }
+
+    #[test]
+    fn benign_unload_errors_are_success() {
+        // router 对「没这个模型」和「本来就没跑」都回 400，界面不该报错
+        assert!(benign_unload_error(400, "model is not found"));
+        assert!(benign_unload_error(400, "model is not running"));
+        assert!(benign_unload_error(404, "anything"));
+        assert!(!benign_unload_error(400, "model is busy"));
+        assert!(!benign_unload_error(500, "internal error"));
+    }
+
+    #[test]
+    fn ctx_is_multiplied_by_parallel() {
+        // 界面填的是每会话上下文；写进 preset 的要是总上下文（× 并发槽）
+        let per_slot: u32 = 8192;
+        let parallel: u32 = 2;
+        assert_eq!(per_slot.saturating_mul(parallel.max(1)), 16384);
+    }
+}
