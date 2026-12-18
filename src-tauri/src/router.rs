@@ -713,8 +713,18 @@ fn load_failure_reason() -> Option<String> {
         if msg.is_empty() || msg.starts_with("srv    load_model") || msg.contains("exiting due to model loading error") {
             continue;
         }
-        // 优先挑能说明根因的那句
-        if low.contains("requires") || low.contains("not supported") || low.contains("unknown") || low.contains("out of memory") {
+        // 优先挑能说明根因的那句：架构不支持 / 张量维度对不上 / 缺 key / 显存不够，
+        // 都比最后那句笼统的 common_init_: failed to load model 有用
+        if low.contains("requires")
+            || low.contains("not supported")
+            || low.contains("unknown")
+            || low.contains("out of memory")
+            || low.contains("invalid number of dimensions")
+            || low.contains("patch_embedding")
+            || low.contains("key not found in model")
+            || low.contains("failed to allocate")
+            || low.contains("unable to allocate")
+        {
             best = Some(msg.to_string());
         }
         fallback = Some(msg.to_string());
@@ -729,7 +739,9 @@ fn load_failure_reason() -> Option<String> {
     })
 }
 
-/// 把 llama.cpp 的原始报错翻译成人能看懂的原因，原始文本附在括号里备查
+/// 把 llama.cpp 的原始报错翻译成人能看懂的原因，原始文本附在括号里备查。
+/// 已知原因 + 「failed to load model '路径'」这种只有路径的日志，就不再附英文原文了——
+/// 界面上只显示模型名和路径，用户看一堆英文路径没有任何信息量。
 fn explain_load_error(raw: &str) -> String {
     let mut r = raw.trim().to_string();
     if r.chars().count() > 300 {
@@ -737,7 +749,7 @@ fn explain_load_error(raw: &str) -> String {
     }
     let low = r.to_lowercase();
     let hint = if low.contains("invalid number of dimensions") || low.contains("patch_embedding") {
-        Some("这个 gguf 不是文本对话模型（图像/视频生成等），llama.cpp 服务端加载不了")
+        Some("这个 gguf 不是文本对话模型（张量维度是 5 维，常见于图像/视频生成模型），llama.cpp 服务端加载不了，换文本对话模型")
     } else if low.contains("key not found in model") || low.contains("unknown model architecture") {
         Some("这个 gguf 和当前 llama.cpp 运行库不兼容，去「引擎」页更新运行库或换个量化版本")
     } else if low.contains("out of memory")
@@ -755,11 +767,24 @@ fn explain_load_error(raw: &str) -> String {
     } else {
         None
     };
+    let redundant = low.contains("failed to load model") || low.contains("common_init_");
     match hint {
-        Some(h) if r.is_empty() => h.to_string(),
+        Some(h) if r.is_empty() || redundant => h.to_string(),
         Some(h) => format!("{h}（{r}）"),
         None => r,
     }
+}
+
+/// 只有「显存/内存不够」这类错误才值得卸载别的模型重试；
+/// 架构不支持、文件坏了、运行库不匹配，卸一百个模型也加载不上
+fn retry_worth(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    low.contains("out of memory")
+        || low.contains("unable to allocate")
+        || low.contains("failed to allocate")
+        || low.contains("insufficient")
+        || low.contains("cuda error")
+        || low.contains("not enough")
 }
 
 /// 一次加载尝试的结果：msg 给人看，retry 表示「换掉别的驻留模型重试可能有用」
@@ -803,7 +828,7 @@ async fn load_once(sh: &Shared, hit: &str) -> Result<(), LoadFailure> {
         if !matches!(st.as_deref(), Some("loading") | Some("loaded")) {
             return Err(LoadFailure {
                 msg: format!("加载「{hit}」失败：{}", explain_load_error(&msg)),
-                retry: true,
+                retry: retry_worth(&msg),
             });
         }
     }
@@ -813,11 +838,14 @@ async fn load_once(sh: &Shared, hit: &str) -> Result<(), LoadFailure> {
         match status_of(sh, hit).await.as_deref() {
             Some("loaded") => return Ok(()),
             Some("unloaded") => {
-                let msg = match load_failure_reason() {
+                let reason = load_failure_reason();
+                // 架构不对/文件坏了，卸载别的模型也没用，别再白折腾一次
+                let retry = reason.as_deref().map(retry_worth).unwrap_or(true);
+                let msg = match reason {
                     Some(w) => format!("「{hit}」加载失败：{}", explain_load_error(&w)),
                     None => format!("「{hit}」加载后被卸载，可能是显存不足"),
                 };
-                return Err(LoadFailure { msg, retry: true });
+                return Err(LoadFailure { msg, retry });
             }
             _ => {}
         }
@@ -1017,6 +1045,24 @@ mod unload_and_load_tests {
         // 认不出来的错误原样返回，不要瞎猜
         let u = explain_load_error("something weird happened");
         assert_eq!(u, "something weird happened");
+    }
+
+    #[test]
+    fn explain_drops_useless_path_log() {
+        // 只有路径的 common_init_ 日志不用再附在提示后面，界面上已经显示模型名
+        let e = explain_load_error(
+            "cmn  common_init_: failed to load model 'D:\\AI-Models\\x\\y.gguf'",
+        );
+        assert!(e.contains("模型初始化失败"), "{e}");
+        assert!(!e.contains(".gguf"), "{e}");
+    }
+
+    #[test]
+    fn only_memory_errors_are_worth_retry() {
+        assert!(retry_worth("failed to allocate compute buffers: out of memory"));
+        assert!(retry_worth("CUDA error: out of memory"));
+        assert!(!retry_worth("tensor 'patch_embedding.weight' has invalid number of dimensions: 5 > 4"));
+        assert!(!retry_worth("key not found in model: qwen3vl.context_length"));
     }
 
     #[test]
