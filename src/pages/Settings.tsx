@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Settings as S, type UpdateInfo } from "../api";
-import { useApp, rankModels } from "../appctx";
+import { useApp, rankModels, fmtSize } from "../appctx";
 import { toast } from "../ui";
 
 type Tab = "general" | "model" | "engine" | "api" | "advanced" | "about";
@@ -24,6 +24,8 @@ export default function Settings() {
   const [updating, setUpdating] = useState(false);
   const [appBusy, setAppBusy] = useState(false);
   const [newDir, setNewDir] = useState("");
+  const [pickOnly, setPickOnly] = useState("");
+  const [pickOnly2, setPickOnly2] = useState("");
 
   useEffect(() => setDraft(settings), [settings]);
   useEffect(() => {
@@ -290,28 +292,137 @@ export default function Settings() {
           </div>
 
           <div className="set-block">
-            <h3>只加载指定模型</h3>
+            <h3>预设加载（开机驻留）</h3>
             <div className="set-item">
-              <span className="nm">只允许加载</span>
-              <div className="ctrl">
-                <select
-                  style={{ minWidth: 280 }}
-                  value={(draft.only_load ?? [])[0] ?? ""}
-                  onChange={(e) => set("only_load", e.target.value ? [e.target.value] : [])}
-                >
-                  <option value="">不限制（所有模型都能加载）</option>
-                  {rankModels(env?.models ?? [], env?.gpu.vram_total ?? 0).map((m) => (
-                    <option key={m.path} value={m.path}>
-                      {m.name} · {m.kind} · {m.quant || "未知量化"}
-                    </option>
+              <span className="nm">启动后加载</span>
+              <div className="ctrl" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                <div className="row">
+                  <select
+                    style={{ minWidth: 260 }}
+                    value={pickOnly}
+                    onChange={(e) => setPickOnly(e.target.value)}
+                  >
+                    <option value="">选择一个模型…</option>
+                    {rankModels(env?.models ?? [], env?.gpu.vram_total ?? 0)
+                      .filter((m) => !(draft.preload_models ?? []).includes(m.path))
+                      .map((m) => (
+                        <option key={m.path} value={m.path}>
+                          {m.name} · {m.kind} · {m.quant || "未知量化"} · {fmtSize(m.size_mb)}
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      const list = draft.preload_models ?? [];
+                      if (!pickOnly) return toast("先选一个模型");
+                      const cap = Math.max(1, draft.max_loaded || 1);
+                      if (list.length >= cap)
+                        return toast(`最多 ${cap} 个（受「同时驻留模型数」限制，可先调大它）`);
+                      set("preload_models", [...list, pickOnly]);
+                      setPickOnly("");
+                    }}
+                  >
+                    添加
+                  </button>
+                  {(draft.preload_models ?? []).length > 0 && (
+                    <button className="btn ghost sm" onClick={() => set("preload_models", [])}>
+                      清空
+                    </button>
+                  )}
+                </div>
+                <div className="row wrap">
+                  {(draft.preload_models ?? []).map((p) => (
+                    <span className="tag" key={p}>
+                      {env?.models.find((m) => m.path === p)?.name ||
+                        p.split(/[\\/]/).pop()?.replace(/\.gguf$/i, "")}
+                      <button
+                        className="link"
+                        style={{ marginLeft: 6 }}
+                        onClick={() =>
+                          set("preload_models", (draft.preload_models ?? []).filter((x) => x !== p))
+                        }
+                      >
+                        ✕
+                      </button>
+                    </span>
                   ))}
-                </select>
+                  {(draft.preload_models ?? []).length === 0 && (
+                    <span className="muted">空 = 启动不预加载，模型按需加载</span>
+                  )}
+                </div>
+                <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+                  应用启动或重启模型服务后，会依次把这里选的模型加载进显存（最多{" "}
+                  {Math.max(1, draft.max_loaded || 1)} 个，受「同时驻留模型数」限制）。
+                  加载完在「运行 → 已驻留」里能看到它们。
+                </p>
               </div>
             </div>
-            <p className="muted" style={{ fontSize: 12 }}>
-              选了一个之后，其他模型不参与加载：各页面的模型下拉里只剩它，局域网请求别的 model 会被直接拒绝并说明原因。
-              想恢复「谁都能加载」选回「不限制」。适合显存只够常驻一个大模型的情况。
-            </p>
+          </div>
+
+          <div className="set-block">
+            <h3>只允许加载（可选）</h3>
+            <div className="set-item">
+              <span className="nm">白名单</span>
+              <div className="ctrl" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                <div className="row">
+                  <select
+                    style={{ minWidth: 260 }}
+                    value={pickOnly2}
+                    onChange={(e) => setPickOnly2(e.target.value)}
+                  >
+                    <option value="">选择一个模型…</option>
+                    {rankModels(env?.models ?? [], env?.gpu.vram_total ?? 0)
+                      .filter((m) => !(draft.only_load ?? []).includes(m.path))
+                      .map((m) => (
+                        <option key={m.path} value={m.path}>
+                          {m.name} · {m.kind} · {m.quant || "未知量化"}
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      const list = draft.only_load ?? [];
+                      if (!pickOnly2) return toast("先选一个模型");
+                      set("only_load", [...list, pickOnly2]);
+                      setPickOnly2("");
+                    }}
+                  >
+                    添加
+                  </button>
+                  {(draft.only_load ?? []).length > 0 && (
+                    <button className="btn ghost sm" onClick={() => set("only_load", [])}>
+                      清空（不限制）
+                    </button>
+                  )}
+                </div>
+                <div className="row wrap">
+                  {(draft.only_load ?? []).map((p) => (
+                    <span className="tag" key={p}>
+                      {env?.models.find((m) => m.path === p)?.name ||
+                        p.split(/[\\/]/).pop()?.replace(/\.gguf$/i, "")}
+                      <button
+                        className="link"
+                        style={{ marginLeft: 6 }}
+                        onClick={() =>
+                          set("only_load", (draft.only_load ?? []).filter((x) => x !== p))
+                        }
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  ))}
+                  {(draft.only_load ?? []).length === 0 && (
+                    <span className="muted">空 = 不限制，任何模型都能按需加载</span>
+                  )}
+                </div>
+                <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+                  填了之后其他模型一律不加载：各页面下拉里只剩它们，局域网请求别的 model 会被直接拒绝并说明原因。
+                  不想限制就留空。
+                </p>
+              </div>
+            </div>
           </div>
 
           <div className="set-block">

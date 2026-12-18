@@ -267,22 +267,40 @@ async fn service_start(app: AppHandle, shared: State<'_, Shared>) -> Result<u16,
     })?;
     let _ = app.emit("service", json!({ "running": true, "port": real }));
     oplog::log("服务", &format!("启动服务 · 对外 {} · 内部 {}", sh.gateway.lock().as_ref().map(|g| g.port).unwrap_or(0), real));
-    if let Ok(pre) = {
-        let s = sh.settings.lock().clone();
-        // 只加载白名单里点了一个模型时，等同于「开机就把它驻留」，局域网第一个请求也就快了
-        Ok::<String, String>(if !s.preload_model.trim().is_empty() {
-            s.preload_model
-        } else if s.only_load.len() == 1 {
-            s.only_load[0].clone()
-        } else {
-            String::new()
-        })
-    } {
-        if !pre.trim().is_empty() {
-            let _ = router::ensure_loaded(&sh, &pre).await;
+    preload_models(&sh).await;
+    Ok(real)
+}
+
+/// 启动/重启服务后把「预设加载」的模型依次驻留（第一个模型 + 只加载白名单），最多到同时驻留上限
+async fn preload_models(sh: &Shared) {
+    let s = sh.settings.lock().clone();
+    let mut list: Vec<String> = Vec::new();
+    if !s.preload_model.trim().is_empty() {
+        list.push(s.preload_model.clone());
+    }
+    for m in s.preload_models.iter().chain(s.only_load.iter()) {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+            list.push(m.clone());
         }
     }
-    Ok(real)
+    if list.is_empty() {
+        return;
+    }
+    let max = s.max_loaded.max(1) as usize;
+    if list.len() > max {
+        crate::oplog::log(
+            "模型",
+            &format!(
+                "预设加载 {} 个模型，但「同时驻留」上限是 {max}，只加载前 {max} 个",
+                list.len()
+            ),
+        );
+    }
+    for m in list.into_iter().take(max) {
+        if let Err(e) = router::ensure_loaded(sh, &m).await {
+            crate::oplog::log("模型", &format!("预设加载 {m} 失败：{e}"));
+        }
+    }
 }
 
 #[tauri::command]
@@ -1298,18 +1316,7 @@ pub fn run() {
                     match router::start(sh.clone(), rport).await {
                         Ok(real) => {
                             let _ = handle.emit("service", json!({ "running": true, "port": real }));
-                            let s0 = sh.settings.lock().clone();
-                            // 只加载名单里只点了一个模型时，开机就把它驻留，省掉局域网第一个请求的冷启动
-                            let pre = if !s0.preload_model.trim().is_empty() {
-                                s0.preload_model
-                            } else if s0.only_load.len() == 1 {
-                                s0.only_load[0].clone()
-                            } else {
-                                String::new()
-                            };
-                            if !pre.trim().is_empty() {
-                                let _ = router::ensure_loaded(&sh, &pre).await;
-                            }
+                            preload_models(&sh).await;
                         }
                         Err(e) => {
                             let _ = handle.emit("service", json!({ "running": false, "error": e }));

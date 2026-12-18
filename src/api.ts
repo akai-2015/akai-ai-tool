@@ -27,6 +27,8 @@ export interface Settings {
   allow_lan: boolean;
   /** 只允许加载的模型（id 或路径）；空数组 = 不限制 */
   only_load: string[];
+  /** 预设加载：启动后自动驻留这些模型 */
+  preload_models: string[];
   model_dir: string;
   theme: string;
   update_feed: string;

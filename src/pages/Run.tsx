@@ -415,7 +415,36 @@ export default function Run() {
 
       {loaded.length + loading.length === 0 ? (
         <div className="panel empty">
-          还没有模型驻留。在下面点「加载」，或在「对话」里直接发消息，会按需自动加载。
+          <div>还没有模型驻留。在下面点「加载」，或在「对话」里直接发消息，会按需自动加载。</div>
+          {(settings ? [...(settings.preload_models ?? []), ...(settings.only_load ?? [])] : []).length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              预设加载：
+              {[...(settings!.preload_models ?? []), ...(settings!.only_load ?? [])]
+                .filter((p, i, a) => a.indexOf(p) === i)
+                .map((p) => p.split(/[\\/]/).pop()?.replace(/\.gguf$/i, ""))
+                .join("、")}
+              {" "}
+              <button
+                className="btn sm"
+                onClick={async () => {
+                  const list = [
+                    ...(settings!.preload_models ?? []),
+                    ...(settings!.only_load ?? []),
+                  ].filter((p, i, a) => a.indexOf(p) === i);
+                  for (const p of list) {
+                    try {
+                      await api.loadModel(p);
+                    } catch (e) {
+                      toast(`加载失败：${String(e)}`);
+                    }
+                  }
+                  await load();
+                }}
+              >
+                现在加载这些
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div className="resident">

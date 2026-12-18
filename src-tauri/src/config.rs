@@ -78,6 +78,8 @@ pub struct Settings {
     /// 只允许加载这些模型（写 id 或 gguf 完整路径）；空 = 不限制。
     /// 只想常驻一个大模型时用它：白名单外的模型既不自动加载，调用也会被拒绝。
     pub only_load: Vec<String>,
+    /// 预设加载：应用启动/重启服务后自动驻留这些模型（不影响其他模型能否按需加载）
+    pub preload_models: Vec<String>,
     /// 每个模型的参数覆盖
     pub overrides: HashMap<String, ModelOverride>,
 }
@@ -140,6 +142,7 @@ impl Default for Settings {
             update_repo: "akai-2015/akai-ai-tool".into(),
             allow_lan: false,
             only_load: Vec::new(),
+            preload_models: Vec::new(),
             overrides: HashMap::new(),
         }
     }
