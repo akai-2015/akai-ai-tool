@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type ModelInfo } from "../api";
-import { useApp, fmtSize } from "../appctx";
+import { useApp, fmtSize, rankModels, bestModel, SPECIAL_MODEL } from "../appctx";
 import { MODEL_FILTERS, modelMatches } from "../modelkind";
 import { Icon, I, toast, poll } from "../ui";
 import { bench, getTps, putTps, tpsLevel } from "../perf";
-
-/** 草稿 / 投影文件跟着主模型跑，不能单独加载，也不该出现在启动设置里 */
-const SPECIAL_FILE = /dspark|dflash|draft|eagle|mtp|mmproj|projector/i;
 
 const CTX_OPTS: [string, string][] = [
   ["0", "自动"],
@@ -104,6 +101,13 @@ export default function Run() {
     };
   }, [pick]);
 
+  /** 没手动选过就默认选中「最优模型」，打开页面直接看到它的启动参数 */
+  useEffect(() => {
+    if (pick || !models.length) return;
+    const b = bestModel(models, env?.gpu?.vram_total ?? 0);
+    if (b) setPick(b.id);
+  }, [pick, models, env?.gpu?.vram_total]);
+
   const saveLaunch = async (restart: boolean) => {
     if (!pick) return;
     setLpBusy(true);
@@ -122,14 +126,20 @@ export default function Run() {
   };
 
   const tpsOf = (id: string) => tick?.models.find((m) => m.id === id)?.tps ?? 0;
+  const vramTotalMb = env?.gpu?.vram_total ?? 0;
+  /** 按「最优模型」排序：下拉框、列表都从最好的开始，默认也选它 */
+  const ranked = useMemo(() => rankModels(models, vramTotalMb), [models, vramTotalMb]);
   const loaded = useMemo(() => models.filter((m) => m.status === "loaded"), [models]);
   const loading = useMemo(() => models.filter((m) => m.status === "loading"), [models]);
   const idle = useMemo(() => models.filter((m) => m.status !== "loaded" && m.status !== "loading"), [models]);
   const [kindF, setKindF] = useState("全部");
-  const idleShown = useMemo(
-    () => idle.filter((m) => modelMatches(m.kind, m.display || m.id, kindF)),
-    [idle, kindF]
-  );
+  const idleShown = useMemo(() => {
+    // 列表顺序也按最优排，第一个就是最该先试的那个
+    const order = new Map(ranked.map((m, i) => [m.id, i]));
+    return idle
+      .filter((m) => modelMatches(m.kind, m.display || m.id, kindF))
+      .sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9));
+  }, [idle, kindF, ranked]);
   const countOf = (f: string) => idle.filter((m) => modelMatches(m.kind, m.display || m.id, f)).length;
   const residentMb = loaded.reduce((a, m) => a + (m.vram_mb || 0), 0);
   const vramTotal = env?.gpu?.vram_total ?? 0;
@@ -474,8 +484,8 @@ export default function Run() {
             onChange={(e) => setPick(e.target.value)}
           >
             <option value="">选一个模型，配置它的启动方式…</option>
-            {models
-              .filter((m) => !SPECIAL_FILE.test(m.path || m.id))
+            {ranked
+              .filter((m) => !SPECIAL_MODEL.test(m.path || m.id))
               .map((m) => (
               <option key={m.id} value={m.id}>
                 {(m.display || m.id) + ` · ${m.kind}` + (m.status === "loaded" ? " · 已驻留" : "")}
@@ -713,7 +723,7 @@ export default function Run() {
           </div>
           {idleShown.map((m) => {
             // 草稿 / 投影文件不能单独加载，测速也会失败，直接不给按
-            const special = SPECIAL_FILE.test(m.path || m.id);
+            const special = SPECIAL_MODEL.test(m.path || m.id);
             return (
             <div className="tbl-r" key={m.id}>
               <div className="proc-name c-name">

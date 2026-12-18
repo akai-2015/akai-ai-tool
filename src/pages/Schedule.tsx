@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import { useApp, pickDefaultModel } from "../appctx";
+import { useApp, pickDefaultModel, rankModels } from "../appctx";
 import { toast } from "../ui";
 
 type Repeat = "once" | "daily" | "weekday";
@@ -48,7 +48,10 @@ export default function Schedule() {
     enabled: true,
   });
 
-  const models = env?.models ?? [];
+  const models = useMemo(
+    () => rankModels(env?.models ?? [], env?.gpu?.vram_total ?? 0),
+    [env?.models, env?.gpu?.vram_total]
+  );
   const port = env?.service_port ?? settings?.service_port ?? 18081;
 
   useEffect(() => {

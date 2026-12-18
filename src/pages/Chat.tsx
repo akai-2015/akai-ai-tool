@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, logOp, type ModelInfo } from "../api";
-import { useApp } from "../appctx";
+import { useApp, rankModels, SPECIAL_MODEL } from "../appctx";
 import { toast, Icon, I, poll } from "../ui";
 
 type Msg = { role: "user" | "assistant"; content: string; think?: string };
@@ -25,7 +25,7 @@ const SUGGEST = [
 ];
 
 export default function Chat() {
-  const { tick } = useApp();
+  const { tick, env } = useApp();
   const [convs, setConvs] = useState<Conv[]>(read);
   const [active, setActive] = useState<string>(read()[0]?.id ?? "");
   const [q, setQ] = useState("");
@@ -39,6 +39,9 @@ export default function Chat() {
   const [booting, setBooting] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const abort = useRef<AbortController | null>(null);
+  // env 在轮询闭包里可能是第一帧的 null，用 ref 每次都拿最新的显存
+  const vramRef = useRef(0);
+  vramRef.current = env?.gpu?.vram_total ?? 0;
 
   const conv = convs.find((c) => c.id === active);
 
@@ -48,9 +51,11 @@ export default function Chat() {
       setRunning(st.running);
       setPort(st.port || 0);
       if (st.running) {
-        // 草稿 / 投影文件不能单独对话，选了必报错，直接不列出来
-        const list = (await api.listModels()).filter(
-          (m) => !/dspark|dflash|draft|eagle|mtp|mmproj|projector/i.test(m.path || m.id)
+        // 草稿 / 投影文件不能单独对话，选了必报错，直接不列出来；
+        // 排序按「最优模型」打分，第一个就是默认要用的那个
+        const list = rankModels(
+          (await api.listModels()).filter((m) => !SPECIAL_MODEL.test(m.path || m.id)),
+          vramRef.current
         );
         setModels(list);
         setModel((cur) => (cur && list.some((m) => m.id === cur) ? cur : list[0]?.id ?? ""));
