@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, parseOps, type OpEntry } from "../api";
 import { Icon, I, toast, poll } from "../ui";
 
-const KINDS = ["全部", "服务", "模型", "下载", "对话", "设置", "网关", "资源", "更新", "应用"];
+const KINDS = ["全部", "调用", "服务", "模型", "下载", "对话", "设置", "网关", "资源", "更新", "应用"];
 const LIMITS = [200, 500, 1000];
 
 /** 只留 月-日 时:分:秒，年份在页头提示里 */

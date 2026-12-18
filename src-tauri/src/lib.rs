@@ -962,9 +962,20 @@ fn gguf_peek(path: String) -> Result<discovery::ModelFile, String> {
 }
 
 #[tauri::command]
-fn delete_model_file(path: String) -> Result<u64, String> {
-    let md = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+async fn delete_model_file(shared: State<'_, Shared>, path: String) -> Result<u64, String> {
+    let sh = shared.inner().clone();
+    // 正在显存里跑的模型，gguf 被进程占用，直接删会报「拒绝访问」；先卸掉再删
+    if router::is_running(&sh) {
+        if let Ok(id) = router::find_id(&sh, &path).await {
+            if router::status_of(&sh, &id).await.as_deref() == Some("loaded") {
+                let _ = router::unload(&sh, &id).await;
+                oplog::log("模型", &format!("删除文件前先卸载驻留的 {id}"));
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            }
+        }
+    }
+    let md = std::fs::metadata(&path).map_err(|e| format!("读不到这个文件：{e}"))?;
+    std::fs::remove_file(&path).map_err(|e| format!("删除失败（文件可能仍被占用）：{e}"))?;
     oplog::log("模型", &format!("删除模型文件 {path}（{} MB）", md.len() / 1048576));
     Ok(md.len())
 }

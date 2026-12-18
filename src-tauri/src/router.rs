@@ -469,7 +469,7 @@ pub async fn models(sh: &Shared) -> Result<Vec<ModelInfo>, String> {
     Ok(out)
 }
 
-async fn status_of(sh: &Shared, id: &str) -> Option<String> {
+pub async fn status_of(sh: &Shared, id: &str) -> Option<String> {
     let raw = raw_models(sh).await.ok()?;
     raw.iter()
         .find(|m| m.get("id").and_then(|x| x.as_str()) == Some(id))
