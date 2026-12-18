@@ -13,6 +13,9 @@ export type PageId =
   | "logs"
   | "settings";
 
+/** 从概览/推荐卡跳到模型页的「下载意图」：把仓库、来源、量化一起带过去 */
+export type DlIntent = { repo: string; src: "hf" | "ms"; quant?: string; auto?: boolean; t: number };
+
 export interface AppCtxValue {
   env: EnvReport | null;
   settings: Settings | null;
@@ -22,6 +25,8 @@ export interface AppCtxValue {
   goto: (p: PageId) => void;
   focusModel: string;
   setFocusModel: (id: string) => void;
+  dlIntent: DlIntent | null;
+  goDownload: (r: Omit<DlIntent, "t">) => void;
 }
 
 export const AppCtx = createContext<AppCtxValue>({
@@ -33,6 +38,8 @@ export const AppCtx = createContext<AppCtxValue>({
   goto: () => {},
   focusModel: "",
   setFocusModel: () => {},
+  dlIntent: null,
+  goDownload: () => {},
 });
 
 export const useApp = () => useContext(AppCtx);

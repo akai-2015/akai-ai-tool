@@ -832,9 +832,10 @@ async fn load_once(sh: &Shared, hit: &str) -> Result<(), LoadFailure> {
             });
         }
     }
-    // 轮询直到 loaded
-    for _ in 0..240 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    // 轮询直到 loaded：前 8 秒密一点（150ms），之后放慢，省得加载完还白等半秒
+    for i in 0..240 {
+        let wait = if i < 53 { 150 } else { 500 };
+        tokio::time::sleep(Duration::from_millis(wait)).await;
         match status_of(sh, hit).await.as_deref() {
             Some("loaded") => return Ok(()),
             Some("unloaded") => {
@@ -866,8 +867,49 @@ async fn evict_lru(sh: &Shared, keep: &str) -> Option<String> {
         .map(|m| m.id.clone())
 }
 
+/// 加载前按显存预判：放不下就先卸最久没用的。
+/// 以前是「先撞一次加载失败（几秒）→ 等 800ms → 卸一个 → 再加载」，局域网调用白白卡好几秒。
+async fn pre_evict_for_vram(sh: &Shared, keep: &str) {
+    let (total, used) = {
+        let g = sh.gpu.lock();
+        (g.vram_total, g.vram_used)
+    };
+    if total == 0 {
+        return; // 没读到显卡信息就按老办法走，别乱猜
+    }
+    let size = match models(sh).await {
+        Ok(list) => list.iter().find(|m| m.id == keep).map(|m| m.size_mb).unwrap_or(0),
+        Err(_) => 0,
+    };
+    if size == 0 {
+        return;
+    }
+    // 权重 + KV/计算缓冲，粗估 1.1 倍再留 500MB 余量
+    let need = (size as f64 * 1.1) as u64 + 500;
+    if used + need <= total {
+        return;
+    }
+    for _ in 0..2 {
+        let Some(v) = evict_lru(sh, keep).await else { break };
+        crate::oplog::log("模型", &format!("显存不够装 {keep}，先卸载 {v} 腾位置"));
+        if let Err(e) = unload(sh, &v).await {
+            crate::oplog::log("模型", &format!("腾位置时卸载 {v} 失败：{e}"));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (t2, u2) = {
+            let g = sh.gpu.lock();
+            (g.vram_total, g.vram_used)
+        };
+        if t2 == 0 || u2 + need <= t2 {
+            break;
+        }
+    }
+}
+
 /// 确保某模型已驻留（必要时按 LRU 腾位置），返回 router 里的真实 id
 pub async fn ensure_loaded(sh: &Shared, want: &str) -> Result<String, String> {
+    let t0 = std::time::Instant::now();
     let hit = find_id(sh, want).await?;
     match status_of(sh, &hit).await.as_deref() {
         Some("loaded") => {
@@ -877,6 +919,8 @@ pub async fn ensure_loaded(sh: &Shared, want: &str) -> Result<String, String> {
         Some("loading") => { /* 继续等 */ }
         _ => {
             crate::oplog::log("模型", &format!("加载模型 {hit}"));
+            // 显存不够时先腾位置：以前是等加载失败（几秒）再卸一个重试，白等一大截
+            pre_evict_for_vram(sh, &hit).await;
         }
     }
     let mut first = match load_once(sh, &hit).await {
@@ -907,7 +951,13 @@ pub async fn ensure_loaded(sh: &Shared, want: &str) -> Result<String, String> {
     match first {
         None => {
             sh.last_used.lock().insert(hit.clone(), now_ms());
-            crate::oplog::log("模型", &format!("模型 {hit} 已就绪"));
+            crate::oplog::log(
+                "模型",
+                &format!(
+                    "模型 {hit} 已就绪（加载耗时 {:.1}s）",
+                    t0.elapsed().as_secs_f32()
+                ),
+            );
             Ok(hit)
         }
         Some(e) => {

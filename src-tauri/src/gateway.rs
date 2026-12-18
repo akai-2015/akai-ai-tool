@@ -395,12 +395,20 @@ async fn chat_like(
     }
     if in_router {
         let call = CallLog::new(who.clone(), &resolved, stream, ua.clone());
+        // 把「等模型加载」的时间单独记出来：局域网调用慢，十有八九卡在这一步
+        let load_t0 = std::time::Instant::now();
         let rid = match router::ensure_loaded(&sh, &resolved).await {
             Ok(id) => id,
             Err(e) => {
                 call.write(Some(StatusCode::SERVICE_UNAVAILABLE), None, "加载失败");
                 return json_err(StatusCode::SERVICE_UNAVAILABLE, e);
             }
+        };
+        let load_s = load_t0.elapsed().as_secs_f32();
+        let note = if load_s > 0.2 {
+            format!("等待加载 {load_s:.1}s")
+        } else {
+            String::new()
         };
         let port = match sh.service.lock().as_ref().map(|s| s.port) {
             Some(p) => p,
@@ -411,6 +419,9 @@ async fn chat_like(
         };
         v["model"] = json!(rid);
         let url = format!("http://127.0.0.1:{port}{up_path}");
+        if !note.is_empty() {
+            crate::oplog::log("调用", &format!("{who} 等 {resolved} {note}"));
+        }
         if stream {
             let r = match cli.post(&url).json(&v).send().await {
                 Ok(r) => r,
@@ -434,7 +445,7 @@ async fn chat_like(
             return sse_logged(r, call).await;
         }
         let (st, b) = proxy_json_retry(&url, &v, &cli, &sh, &resolved).await;
-        call.write(Some(st), usage_of(&b), "");
+        call.write(Some(st), usage_of(&b), &note);
         return json_response(st, b);
     }
 

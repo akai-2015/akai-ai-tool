@@ -75,7 +75,7 @@ const estimateOf = (id: string) => {
 };
 
 export default function Models() {
-  const { env, tick, settings, refresh, goto, setFocusModel } = useApp();
+  const { env, tick, settings, refresh, goto, setFocusModel, dlIntent } = useApp();
   const [tab, setTab] = useState<Tab>("rec");
   const [filter, setFilter] = useState("适合我的电脑");
   const [recs, setRecs] = useState<RecModel[]>([]);
@@ -366,6 +366,40 @@ export default function Models() {
       toast(String(e));
     }
   };
+
+  /** 概览 / 推荐卡点「去下载 / 查看」：带着仓库和量化跳过来，这里直接打开文件列表并按需开下 */
+  const handledIntent = useRef(0);
+  useEffect(() => {
+    if (!dlIntent || dlIntent.t === handledIntent.current) return;
+    handledIntent.current = dlIntent.t;
+    (async () => {
+      const src = dlIntent.src;
+      setTab("download");
+      setSource(src);
+      setRepoSrc(src);
+      setRepo({ id: dlIntent.repo, downloads: 0, likes: 0, updated: "" });
+      setFiles([]);
+      setChosen({});
+      try {
+        const list = src === "hf" ? await api.hfFiles(dlIntent.repo) : await api.msFiles(dlIntent.repo);
+        setFiles(list);
+        const hit =
+          list.find((f) => f.quant.toLowerCase() === (dlIntent.quant || "").toLowerCase()) ??
+          [...list].sort((a, b) => b.size - a.size)[0];
+        if (hit) setChosen((c) => ({ ...c, [dlIntent.repo]: hit }));
+        if (!dlIntent.auto) return;
+        if (!hit) {
+          toast("这个仓库里没有可下载的 gguf");
+          return;
+        }
+        await beginDownload(dlIntent.repo, hit.path, hit.size, src);
+        toast(`已开始下载 ${hit.path.split("/").slice(-1)[0]}`);
+      } catch (e) {
+        toast(`打开 ${dlIntent.repo} 失败：${String(e)}`);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dlIntent]);
 
   const chooseQuant = (r: RecModel, f: HfFile) => {
     setChosen((c) => ({ ...c, [r.repo]: f }));

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, events, dlBusy, dlPaused, type DownloadEvt, type EnvReport, type Settings as S, type Tick, type UpdateInfo } from "./api";
-import { AppCtx, type PageId } from "./appctx";
+import { AppCtx, type DlIntent, type PageId } from "./appctx";
 import { Icon, I, toast, poll } from "./ui";
 import Overview from "./pages/Overview";
 import Models from "./pages/Models";
@@ -49,6 +49,7 @@ export default function App() {
   const [mini, setMini] = useState(false);
   const [upd, setUpd] = useState<UpdateInfo | null>(null);
   const [focusModel, setFocusModel] = useState("");
+  const [dlIntent, setDlIntent] = useState<DlIntent | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [dls, setDls] = useState<Record<string, DownloadEvt>>({});
 
@@ -120,8 +121,12 @@ export default function App() {
     setCleaning(false);
   };
 
-  const gpu = tick?.gpu ?? env?.gpu;
-  const mem = tick?.mem ?? env?.memory;
+  const goDownload = (r: Omit<DlIntent, "t">) => {
+    setDlIntent({ ...r, t: Date.now() });
+    setPage("models");
+  };
+
+  const gpu = tick?.gpu ?? env?.gpu;  const mem = tick?.mem ?? env?.memory;
   const cpu = tick?.cpu ?? env?.cpu;
   const tps = tick?.tps_total ?? (tick?.models ?? []).reduce((a, m) => a + (m.tps || 0), 0);
   const running = tick?.service.running ?? env?.service_running ?? false;
@@ -166,7 +171,7 @@ export default function App() {
 
   return (
     <AppCtx.Provider
-      value={{ env, settings, tick, save, refresh, goto: setPage, focusModel, setFocusModel }}
+      value={{ env, settings, tick, save, refresh, goto: setPage, focusModel, setFocusModel, dlIntent, goDownload }}
     >
       <div id="app">
         <aside className={`side ${mini ? "mini" : ""}`}>

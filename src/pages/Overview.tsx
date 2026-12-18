@@ -50,7 +50,7 @@ const buildRec = (r: HfRepo & { src: string }, totalGb: number): RecModel => {
 const fmtCount = (n?: number) => (!n ? "0" : n >= 10000 ? `${(n / 10000).toFixed(1)}万` : String(n));
 
 export default function Overview() {
-  const { env, tick, refresh, goto, setFocusModel } = useApp();
+  const { env, tick, refresh, goto, setFocusModel, goDownload } = useApp();
   const [recs, setRecs] = useState<RecModel[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -120,9 +120,10 @@ export default function Overview() {
 
   const runRec = async (r: RecModel) => {
     const local = env.models.find((m) => m.name.toLowerCase().includes(r.name.toLowerCase().slice(0, 8)));
+    // 本机没有这个模型：带着仓库地址和量化直接跳到「下载」页，别只是把人丢到模型页自己找
     if (!local) {
-      toast("本机还没有这个模型，先到「模型」页下载");
-      goto("models");
+      goDownload({ repo: r.repo, src: r.source === "ms" ? "ms" : "hf", quant: r.quant, auto: true });
+      toast(`正在准备下载 ${r.repo} · ${r.quant}`);
       return;
     }
     setFocusModel(local.path);
@@ -306,10 +307,22 @@ export default function Overview() {
                 <div className="rd muted">{r.fit} · {r.quant}</div>
                 <div className="rt">{r.vram_gb ? `${r.vram_gb.toFixed(1)}G` : "—"}</div>
                 <div className="ra" style={{ display: "flex", gap: 6 }}>
-                  <button className="btn sm" onClick={() => goto("models")}>
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      goDownload({ repo: r.repo, src: r.source === "ms" ? "ms" : "hf", quant: r.quant });
+                      toast(`已打开 ${r.repo} 的文件列表`);
+                    }}
+                  >
                     查看
                   </button>
-                  <button className="btn primary sm" onClick={() => goto("models")}>
+                  <button
+                    className="btn primary sm"
+                    onClick={() => {
+                      goDownload({ repo: r.repo, src: r.source === "ms" ? "ms" : "hf", quant: r.quant, auto: true });
+                      toast(`正在准备下载 ${r.repo} · ${r.quant}`);
+                    }}
+                  >
                     去下载
                   </button>
                 </div>

@@ -364,6 +364,9 @@ export default function Run() {
                   ? `同网段设备可用 ${lanBase || "本机 IP"} 调用；切换会重启一次网关`
                   : "关闭时只有本机 127.0.0.1 能调用，避免同网段设备乱用你的显卡"}
               </div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                模型没驻留时，第一个请求要等它加载（大模型 5–6 秒）；想秒回先在下面点「加载」把常用模型驻留
+              </div>
             </div>
             <button
               className={`switch ${net.allow_lan ? "on" : ""}`}
